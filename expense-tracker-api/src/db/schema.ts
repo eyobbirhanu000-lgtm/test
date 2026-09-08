@@ -70,10 +70,14 @@ export const txSourceEnum = pgEnum('tx_source', [
 export const users = pgTable('user', {
   id: uuid('id').primaryKey().defaultRandom(),
   email: text('email').notNull().unique(),
+  username: text('username').notNull().unique(),
+  password: text('password').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+export type User = typeof users.$inferSelect;   
+export type NewUser = typeof users.$inferInsert; 
 // Account
 export const accounts = pgTable('account', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -82,13 +86,17 @@ export const accounts = pgTable('account', {
     .references(() => users.id, { onDelete: 'cascade' }),
   name: accountNameEnum('name').notNull(),
   type: accountTypeEnum('type').notNull(),
-  connectionMode: connectionModeEnum('connection_mode').notNull(),
-  apiAccessToken: text('api_access_token'),
-  apiRefreshToken: text('api_refresh_token'),
+  balance: decimal('balance', { precision: 12, scale: 2 }).notNull().default('0'),
+  // connectionMode: connectionModeEnum('connection_mode').notNull(),
+  // apiAccessToken: text('api_access_token'),
+  // apiRefreshToken: text('api_refresh_token'),
   accountNumberMasked: text('account_number_masked'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export type Account = typeof accounts.$inferSelect;
+export type NewAccount = typeof accounts.$inferInsert;
 
 // Category
 export const categories = pgTable('category', {
