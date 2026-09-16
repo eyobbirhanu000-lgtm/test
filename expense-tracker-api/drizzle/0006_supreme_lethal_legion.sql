@@ -1,0 +1,1 @@
+ALTER TABLE "transaction" ADD COLUMN "to_account_number_masked" text;

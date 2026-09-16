@@ -103,8 +103,6 @@ export const categories = pgTable('category', {
   id: uuid('id').primaryKey().defaultRandom(),
   userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
   name: text('name').notNull(),
-  type: transactionTypeEnum('type').notNull(),
-  icon: text('icon'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -138,36 +136,74 @@ export const transactions = pgTable(
   'transaction',
   {
     id: uuid('id').primaryKey().defaultRandom(),
+
     userId: uuid('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
+
+    // The account money came from / went out of
     accountId: uuid('account_id').references(() => accounts.id, {
       onDelete: 'set null',
     }),
+
+    // Destination account IF that account also exists in our app
     toAccountId: uuid('to_account_id').references(() => accounts.id, {
       onDelete: 'set null',
     }),
-    categoryId: uuid('category_id')
-      .notNull()
-      .references(() => categories.id, { onDelete: 'restrict' }),
-    amount: decimal('amount', { precision: 12, scale: 2 }).notNull(),
+
+    // Destination reported by the bank SMS.
+    // This works even when the recipient does not use our app.
+    toAccountNumberMasked: text('to_account_number_masked'),
+
+    // NULL is allowed because transfers do not need a category
+    categoryId: uuid('category_id').references(() => categories.id, {
+      onDelete: 'set null',
+    }),
+
+    amount: decimal('amount', {
+      precision: 12,
+      scale: 2,
+    }).notNull(),
+
     type: transactionTypeEnum('type').notNull(),
+
     source: txSourceEnum('source').notNull(),
+
     referenceId: text('reference_id'),
+
     rawPayload: jsonb('raw_payload'),
+
     notes: text('notes'),
-    transactedAt: timestamp('transacted_at', { withTimezone: true }).notNull(),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+
+    transactedAt: timestamp('transacted_at', {
+      withTimezone: true,
+    }).notNull(),
+
+    createdAt: timestamp('created_at', {
+      withTimezone: true,
+    })
+      .defaultNow()
+      .notNull(),
+
+    updatedAt: timestamp('updated_at', {
+      withTimezone: true,
+    })
+      .defaultNow()
+      .notNull(),
   },
+
   (table) => ({
-    // Enforces that a TRANSFER always has a destination account set.
-    // (Doesn't cover every possible rule — e.g. tying category.type to
-    // transaction.type still needs a trigger if you want it DB-enforced —
-    // but this catches the most common data-integrity slip.)
-    transferRequiresToAccount: check(
-      'transfer_requires_to_account',
-      sql`(${table.type} <> 'TRANSFER') OR (${table.toAccountId} IS NOT NULL)`
+    // A TRANSFER must have some destination information.
+    // It does NOT require the destination to be a registered app account.
+    transferRequiresDestination: check(
+      'transfer_requires_destination',
+      sql`
+        (${table.type} <> 'TRANSFER')
+        OR (
+          ${table.toAccountId} IS NOT NULL
+          OR ${table.toAccountNumberMasked} IS NOT NULL
+        )
+      `
     ),
   })
 );

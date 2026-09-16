@@ -103,7 +103,7 @@ export const getAccountSummary = async (req: Request, res: Response) => {
       .from(transactions)
       .where(eq(transactions.accountId, accountId));
 
-    if (!transacion) {
+    if (!transacion || transacion.length === 0) {
       return res.status(404).json({
         message: "no transactions found for this account",
       });
