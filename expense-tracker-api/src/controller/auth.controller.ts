@@ -21,54 +21,54 @@ export const register=async (req:Request,res:Response)=>{
         const {email,username,password}=req.body;
         console.log("register controller called",email,username,password);
 
-        // if(!email || !username || !password){
-        //     return res.status(400).json({
-        //         message:"All fields are required"
-        //     })
-        // }
+        if(!email || !username || !password){
+            return res.status(400).json({
+                message:"All fields are required"
+            })
+        }
 
-        // if(password.length<6){
-        //     return res.status(400).json({
-        //         message:"Password must be at least 6 characters"
-        //     })
-        // }
+        if(password.length<6){
+            return res.status(400).json({
+                message:"Password must be at least 6 characters"
+            })
+        }
 
-        // const existingUserEmail = await db.select().from(users).where(eq(users.email,email)).execute();
+        const existingUserEmail = await db.select().from(users).where(eq(users.email,email)).execute();
 
-        // if(existingUserEmail.length>0){
-        //     return res.status(400).json({
-        //         message:"User already exists with this email"
-        //     })
-        // }
+        if(existingUserEmail.length>0){
+            return res.status(400).json({
+                message:"User already exists with this email"
+            })
+        }
 
-        // const existingUserUsername = await db.select().from(users).where(eq(users.username,username)).execute();
+        const existingUserUsername = await db.select().from(users).where(eq(users.username,username)).execute();
 
-        // if(existingUserUsername.length>0){
-        //     return res.status(400).json({
-        //         message:"User already exists with this username"
-        //     })
-        // }
-        // const saltRounds = 10;
-        // const hashedPassword = await bcrypt.hash(password, saltRounds);
-        // const newUser = await db.insert(users).values({
-        //     email,
-        //     username,
-        //     password: hashedPassword
-        // }).returning().execute();
+        if(existingUserUsername.length>0){
+            return res.status(400).json({
+                message:"User already exists with this username"
+            })
+        }
+        const saltRounds = 10;
+        const hashedPassword = await bcrypt.hash(password, saltRounds);
+        const newUser = await db.insert(users).values({
+            email,
+            username,
+            password: hashedPassword
+        }).returning().execute();
 
-        // const token = generateToken(newUser[0].id);
+        const token = generateToken(newUser[0].id);
 
-        // res.status(200).json({
-        //     message:"User registered successfully",
-        //     user:{
-        //         id:newUser[0].id,
-        //         email:newUser[0].email,
-        //         username:newUser[0].username,
-        //         createdAt:newUser[0].createdAt,
-        //         updatedAt:newUser[0].updatedAt
-        //     },
-        //     token
-        // })
+        res.status(201).json({
+            message:"User registered successfully",
+            user:{
+                id:newUser[0].id,
+                email:newUser[0].email,
+                username:newUser[0].username,
+                createdAt:newUser[0].createdAt,
+                updatedAt:newUser[0].updatedAt
+            },
+            token
+        })
         
     } catch (error) {
         console.log("error on register controller",error);
@@ -127,7 +127,13 @@ export const login=async (req:Request,res:Response)=>{
     }
 }
 export const getMe = async (req: Request, res: Response) => {
-  return res.status(200).json({
-    user: req.user,
-  });
+   try{
+
+       return res.status(200).json({
+         user: req.user,
+       });
+   }catch(error){
+        console.log("error in get me controller");
+        res.status(500).json({message:"Internal server error"})
+   }
 };

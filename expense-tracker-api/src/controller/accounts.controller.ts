@@ -1,45 +1,67 @@
 import { Request, Response } from "express";
 import { accounts, NewAccount, transactions } from "../db/schema";
 import { db } from "../db";
-import { eq } from "drizzle-orm";
+import { and, desc, eq, or } from "drizzle-orm";
 
 export const linkAccount = async (req: Request, res: Response) => {
   try {
-    const { accounts: listAccounts } = req.body;
+    const {
+      accountType,
+      accountProvider,
+      accountName,
+      accountNumber,
+      balance} = req.body;
     const userId = req.user?.id;
 
-    // Check authentication
-    if (!userId) {
+    if(!userId){
       return res.status(401).json({
         message: "Unauthorized",
       });
-    }
 
-    // Check accounts
-    if (!Array.isArray(listAccounts) || listAccounts.length === 0) {
+    }
+    
+
+    if (!accountType || !accountProvider || !accountName || !accountNumber || balance === undefined) {
       return res.status(400).json({
-        message: "Accounts are required",
+        message: "All fields are required",
       });
     }
 
-    // Add userId to every account
-    const accountsToInsert: NewAccount[] = listAccounts.map(
-      (account: NewAccount) => ({
-        ...account,
+    const existingAccount = await db
+      .select()
+      .from(accounts)
+      .where(
+        and(
+          eq(accounts.accountNumber, accountNumber),
+          eq(accounts.userId, userId)
+        )
+      )
+      .execute();
+
+    if (existingAccount.length > 0) {
+      return res.status(400).json({
+        message: "Account already exists",
+      });
+    }
+
+    const newAccount = await db
+      .insert(accounts)
+      .values({
+        accountType,
+        accountProvider,
+        accountName,
+        accountNumber,
+        balance,
         userId,
       })
-    );
-
-    // Insert all accounts in one query
-    const insertedAccounts = await db
-      .insert(accounts)
-      .values(accountsToInsert)
-      .returning();
+      .returning()
+      .execute();
 
     return res.status(201).json({
-      message: "Accounts linked successfully",
-      accounts: insertedAccounts,
+      message: "Account linked successfully",
+      account: newAccount[0],
     });
+
   } catch (error) {
     console.error("Error on linkAccount controller:", error);
 
@@ -47,12 +69,13 @@ export const linkAccount = async (req: Request, res: Response) => {
       message: "Internal server error",
     });
   }
-};
+}
 
 export const getAccounts=async(req:Request,res:Response)=>{
   try {
     const userId = req.user?.id;
 
+    console.log("hi")
     // Check authentication
     if (!userId) {
       return res.status(401).json({
@@ -98,22 +121,45 @@ export const getAccountSummary = async (req: Request, res: Response) => {
       });
     }
 
-    const transacion= await db
+    // Check that the account belongs to the authenticated user
+    const account = await db
       .select()
-      .from(transactions)
-      .where(eq(transactions.accountId, accountId));
+      .from(accounts)
+      .where(
+        and(
+          eq(accounts.id, accountId),
+          eq(accounts.userId, userId)
+        )
+      )
+      .limit(1);
 
-    if (!transacion || transacion.length === 0) {
+    if (account.length === 0) {
       return res.status(404).json({
-        message: "no transactions found for this account",
+        message: "Account not found",
       });
     }
 
+    // Fetch income, expenses, and transfers involving this account
+    const transaction = await db
+      .select()
+      .from(transactions)
+      .where(
+        and(
+          eq(transactions.userId, userId),
+          or(
+            eq(transactions.accountId, accountId),
+            eq(transactions.toAccountId, accountId)
+          )
+        )
+      )
+      .orderBy(desc(transactions.transactedAt));
+
     return res.status(200).json({
       message: "Account summary fetched successfully",
-      transactions: transacion,
+      account: account[0],
+      transactions: transaction,
     });
-    
+
   } catch (error) {
     console.error("Error on getAccountSummary controller:", error);
 
@@ -121,4 +167,4 @@ export const getAccountSummary = async (req: Request, res: Response) => {
       message: "Internal server error",
     });
   }
-}
+};

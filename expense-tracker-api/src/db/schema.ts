@@ -9,6 +9,7 @@ import {
   jsonb,
   check,
 } from 'drizzle-orm/pg-core';
+import { uniqueIndex } from "drizzle-orm/pg-core";
 import { relations, sql } from 'drizzle-orm';
 
 // -------------------- ENUMS --------------------
@@ -38,10 +39,29 @@ export const accountTypeEnum = pgEnum('account_type', [
 
 
 export const accountNameEnum = pgEnum('account_name', [
+  "ABYSSINIA",
+  "AMHARA",
+  "AWASH",
+  "BUNNA",
   'CBE',
-  'TELEBIRR',
+  "COOP",
   'DASHN',
+  "ENAT",
+  "HIBRET",
+  "NIB",
+  "OROMIA",
+  "WEGAGEN",
+  "ZEMEN",
+  "TELEBIRR",
+  "CBEBIRR",
+  "MPESA",
+  "AMOLE",
+  "AWASHBIRR",
+  "KACHA",
+  "YAYA",
+  "HELLOCASH"
 ]);
+  
 
 export const connectionModeEnum = pgEnum('connection_mode', [
   'SMS',
@@ -64,6 +84,11 @@ export const txSourceEnum = pgEnum('tx_source', [
   'RECURRING',
 ]);
 
+export const categoryEnum = pgEnum("Category_type",[
+  "INCOME",
+  "EXPENSE"
+])
+
 // -------------------- TABLES --------------------
 
 // User
@@ -84,13 +109,14 @@ export const accounts = pgTable('account', {
   userId: uuid('user_id')
     .notNull()
     .references(() => users.id, { onDelete: 'cascade' }),
-  name: accountNameEnum('name').notNull(),
-  type: accountTypeEnum('type').notNull(),
+  accountType: accountTypeEnum('account_type').notNull(),
+  accountProvider: accountNameEnum('account_provider').notNull(),
+  accountName: text('account_name').notNull(),
+  accountNumber: text('account_number').notNull().unique(),
   balance: decimal('balance', { precision: 12, scale: 2 }).notNull().default('0'),
   // connectionMode: connectionModeEnum('connection_mode').notNull(),
   // apiAccessToken: text('api_access_token'),
   // apiRefreshToken: text('api_refresh_token'),
-  accountNumberMasked: text('account_number_masked'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -103,6 +129,9 @@ export const categories = pgTable('category', {
   id: uuid('id').primaryKey().defaultRandom(),
   userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
   name: text('name').notNull(),
+  description: text('description'),
+  isDefault: boolean("is_default").notNull().default(false),
+  type:categoryEnum("categories_type").notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -132,81 +161,87 @@ export const subscriptions = pgTable('subscription', {
 });
 
 // Transaction
+
 export const transactions = pgTable(
-  'transaction',
+  "transaction",
   {
-    id: uuid('id').primaryKey().defaultRandom(),
+    id: uuid("id").primaryKey().defaultRandom(),
 
-    userId: uuid('user_id')
+    userId: uuid("user_id")
       .notNull()
-      .references(() => users.id, { onDelete: 'cascade' }),
+      .references(() => users.id, { onDelete: "cascade" }),
 
-    // The account money came from / went out of
-    accountId: uuid('account_id').references(() => accounts.id, {
-      onDelete: 'set null',
+    // Account the money came from or went out of
+    accountId: uuid("account_id").references(() => accounts.id, {
+      onDelete: "set null",
     }),
 
-    // Destination account IF that account also exists in our app
-    toAccountId: uuid('to_account_id').references(() => accounts.id, {
-      onDelete: 'set null',
+    // Destination account if registered in this app
+    toAccountId: uuid("to_account_id").references(() => accounts.id, {
+      onDelete: "set null",
     }),
 
-    // Destination reported by the bank SMS.
-    // This works even when the recipient does not use our app.
-    toAccountNumberMasked: text('to_account_number_masked'),
-
-    // NULL is allowed because transfers do not need a category
-    categoryId: uuid('category_id').references(() => categories.id, {
-      onDelete: 'set null',
+    // Optional category; transfers may not require one
+    categoryId: uuid("category_id").references(() => categories.id, {
+      onDelete: "set null",
     }),
 
-    amount: decimal('amount', {
+    amount: decimal("amount", {
       precision: 12,
       scale: 2,
     }).notNull(),
 
-    type: transactionTypeEnum('type').notNull(),
+    type: transactionTypeEnum("type").notNull(),
 
-    source: txSourceEnum('source').notNull(),
+    // MANUAL, SMS, or BANK_API
+    source: txSourceEnum("source").notNull(),
 
-    referenceId: text('reference_id'),
+    // Bank/wallet transaction reference, when available
+    referenceId: text("reference_id"),
 
-    rawPayload: jsonb('raw_payload'),
+    // MongoDB document ObjectId stored as a string
+    externalDataId: text("external_data_id"),
 
-    notes: text('notes'),
+    // Optional user-editable description or note
+    notes: text("notes"),
 
-    transactedAt: timestamp('transacted_at', {
+    // Date and time of the actual transaction
+    transactedAt: timestamp("transacted_at", {
       withTimezone: true,
     }).notNull(),
 
-    createdAt: timestamp('created_at', {
+    createdAt: timestamp("created_at", {
       withTimezone: true,
     })
       .defaultNow()
       .notNull(),
 
-    updatedAt: timestamp('updated_at', {
+    updatedAt: timestamp("updated_at", {
       withTimezone: true,
     })
       .defaultNow()
       .notNull(),
   },
-
   (table) => ({
-    // A TRANSFER must have some destination information.
-    // It does NOT require the destination to be a registered app account.
+    // Transfers must have a destination account
     transferRequiresDestination: check(
-      'transfer_requires_destination',
+      "transfer_requires_destination",
       sql`
         (${table.type} <> 'TRANSFER')
-        OR (
-          ${table.toAccountId} IS NOT NULL
-          OR ${table.toAccountNumberMasked} IS NOT NULL
-        )
+        OR ${table.toAccountId} IS NOT NULL
       `
     ),
-  })
+
+    smsReferenceUnique: uniqueIndex(
+    "transaction_user_source_reference_unique"
+  ).on(table.userId, table.source, table.referenceId),
+
+    
+  }),
+
+  
 );
+
 
 // -------------------- RELATIONS --------------------
 
