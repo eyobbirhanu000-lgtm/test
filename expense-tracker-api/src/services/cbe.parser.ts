@@ -6,26 +6,20 @@ export interface ParsedCbeTransaction {
   type: CbeTransactionType;
   source: "SMS";
 
-  // Original transaction amount before any additional fees
   transactionAmount: number;
-
-  // Explicit total deducted, if the SMS contains it
   totalDeducted: number | null;
 
-  // Individual charges
   serviceCharge: number;
   vat: number;
   disasterRecovery: number;
 
-  // Final amount to record against the account balance
   amount: number;
 
-  // Last visible account digits, when available
   accountNumber: string | null;
   toAccountNumber: string | null;
 
   recipient: string | null;
-  transactionNumber:string| null;
+  transactionNumber: string | null;
   balanceAfter: number | null;
   receiptUrl: string | null;
 }
@@ -52,11 +46,11 @@ const extractMoney = (
 };
 
 /**
- * Extracts the last four visible digits from an account number.
+ * Extract last four visible digits.
  *
- * Example:
  * 100012******3456 -> 3456
- * ****1234         -> 1234
+ * 1********1762    -> 1762
+ * 1**1762          -> 1762
  */
 const extractAccountLastDigits = (
   account?: string | null
@@ -69,9 +63,7 @@ const extractAccountLastDigits = (
 };
 
 /**
- * Extract a URL from the SMS.
- * Prefer URLs that look like receipt links, but don't assume
- * a specific CBE hostname without confirming the real SMS format.
+ * Extract the CBE receipt URL.
  */
 const extractReceiptUrl = (message: string): string | null => {
   const urls =
@@ -82,20 +74,24 @@ const extractReceiptUrl = (message: string): string | null => {
   );
 
   return (
-    cleanedUrls.find((url) =>
-      /^https?:\/\/mbreciept\.cbe\.com\.et\//i.test(url)
-    ) ?? null
+    cleanedUrls.find((url) => {
+      try {
+        return (
+          new URL(url).hostname.toLowerCase() ===
+          "mbreciept.cbe.com.et"
+        );
+      } catch {
+        return false;
+      }
+    }) ?? null
   );
 };
 
 /**
- * Extract transaction number from the CBE receipt URL.
+ * Extract transaction ID from CBE receipt URL.
  *
- * Example:
- * https://mbreciept.cbe.com.et/v2-hfHCxHNAkK6XzLjrex9K
- *
- * Returns:
- * hfHCxHNAkK6XzLjrex9K
+ * https://mbreciept.cbe.com.et/v2-ABC123
+ * Returns ABC123
  */
 const extractTransactionNumber = (
   receiptUrl: string | null
@@ -123,9 +119,7 @@ const extractTransactionNumber = (
 };
 
 /**
- * Extract an account number following a phrase such as:
- * "from account 1000****1234"
- * or "on your account 1000****1234".
+ * Extract account number using multiple patterns.
  */
 const extractAccountNumber = (
   text: string,
@@ -145,26 +139,47 @@ const extractAccountNumber = (
 };
 
 /**
- * Parse a CBE SMS into the transaction fields used by the app.
+ * Extract recipient name from account parentheses.
+ */
+const extractRecipientFromAccount = (
+  text: string
+): string | null => {
+  const match = text.match(
+    /(?:from|to) account\s+[0-9*xX]+\s*\(([^)]+)\)/i
+  );
+
+  return match?.[1]?.trim() || null;
+};
+
+/**
+ * Parse CBE SMS messages.
  *
- * Important:
- * - "successfully transferred" => EXPENSE
- * - "debit transaction"         => EXPENSE
- * - "you have received"         => INCOME
+ * Supported:
  *
- * This parser does not create TRANSFER transactions.
+ * 1. You have received ETB ...
+ * 2. You have successfully transferred ETB ...
+ * 3. You transferred ETB ...
+ * 4. You transfered ETB ... (alternative spelling)
+ * 5. A debit transaction of ETB ...
+ *
+ * Business rules:
+ * - Received money = INCOME
+ * - Outgoing transfers = EXPENSE
+ * - Debit transactions = EXPENSE
  */
 export const parseCbeSms = (
   message: string
 ): ParsedCbeTransaction | null => {
   const text = message
+    .replace(/\\:/g, ":")
+    .replace(/\\\//g, "/")
     .replace(/\r?\n/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 
   if (!text) return null;
 
-  // Confirm that this is a CBE message.
+  // Confirm CBE message.
   if (!/Thanks for Banking with CBE/i.test(text)) {
     return null;
   }
@@ -172,138 +187,187 @@ export const parseCbeSms = (
   let type: CbeTransactionType;
   let transactionAmount: number | null = null;
 
-  // Incoming money must be detected as income.
-  if (
-    /you have received\s+ETB\s*\*?\s*[\d,]+(?:\.\d+)?/i.test(
-      text
-    )
-  ) {
+  // --------------------------------------------------
+  // 1. INCOMING TRANSACTION
+  // --------------------------------------------------
+
+  const receivedMatch = text.match(
+    /you have received\s+ETB\s*([\d,]+(?:\.\d+)?)/i
+  );
+
+  if (receivedMatch) {
     type = "INCOME";
+    transactionAmount = parseMoney(receivedMatch[1])!;
+  }
 
-    transactionAmount = extractMoney(
-      /you have received\s+ETB\s*\*?\s*([\d,]+(?:\.\d+)?)/i,
-      text
-    );
-  } else if (
-    /successfully transferred\s+ETB\s*\*?\s*[\d,]+(?:\.\d+)?/i.test(
-      text
-    )
-  ) {
-    // Outgoing transfers are expenses, as requested.
-    type = "EXPENSE";
+  // --------------------------------------------------
+  // 2. OUTGOING TRANSFER
+  // --------------------------------------------------
 
-    transactionAmount = extractMoney(
-      /successfully transferred\s+ETB\s*\*?\s*([\d,]+(?:\.\d+)?)/i,
-      text
+  else {
+    const transferMatch = text.match(
+      /(?:you\s+have\s+)?(?:successfully\s+)?transfer(?:red|ed)\s+ETB\s*([\d,]+(?:\.\d+)?)/i
     );
-  } else if (
-    /a debit transaction of\s+ETB\s*\*?\s*[\d,]+(?:\.\d+)?/i.test(
-      text
-    )
-  ) {
-    // Debit transactions are also expenses.
-    type = "EXPENSE";
 
-    transactionAmount = extractMoney(
-      /a debit transaction of\s+ETB\s*\*?\s*([\d,]+(?:\.\d+)?)/i,
-      text
-    );
-  } else {
-    // Unknown CBE SMS format: don't create a transaction.
-    return null;
+    if (transferMatch) {
+      type = "EXPENSE";
+      transactionAmount = parseMoney(transferMatch[1])!;
+    }
+
+    // --------------------------------------------------
+    // 3. DEBIT TRANSACTION
+    // --------------------------------------------------
+
+    else {
+      const debitMatch = text.match(
+        /a debit transaction of\s+ETB\s*([\d,]+(?:\.\d+)?)/i
+      );
+
+      if (debitMatch) {
+        type = "EXPENSE";
+        transactionAmount = parseMoney(debitMatch[1])!;
+      } else {
+        return null;
+      }
+    }
   }
 
   if (transactionAmount === null) {
     return null;
   }
 
-  // Service charge
+  // --------------------------------------------------
+  // 4. SERVICE CHARGE
+  // --------------------------------------------------
+
   const serviceCharge =
     extractMoney(
-      /service charge of\s*ETB\s*\*?\s*([\d,]+(?:\.\d+)?)/i,
+      /service charge of\s*ETB\s*([\d,]+(?:\.\d+)?)/i,
       text
     ) ?? 0;
 
-  // VAT (15%), supporting:
-  // "VAT (15%) of ETB 1.50"
-  // "VAT 15% of ETB 1.50"
-  // "VAT (15%) of 1.50"
+  // --------------------------------------------------
+  // 5. VAT
+  // --------------------------------------------------
+
   const vat =
     extractMoney(
-      /VAT\s*\(?\s*15%\s*\)?\s*of\s*(?:ETB\s*)?\*?\s*([\d,]+(?:\.\d+)?)/i,
+      /VAT\s*\(?\s*15%\s*\)?\s*of\s*(?:ETB\s*)?([\d,]+(?:\.\d+)?)/i,
       text
     ) ?? 0;
 
-  // Disaster Recovery (5%)
+  // --------------------------------------------------
+  // 6. DISASTER RECOVERY
+  // --------------------------------------------------
+
   const disasterRecovery =
     extractMoney(
-      /Disaster\s+Recovery\s*\(?\s*5%\s*\)?\s*of\s*(?:ETB\s*)?\*?\s*([\d,]+(?:\.\d+)?)/i,
+      /Disaster\s+Recovery\s*\(?\s*5%\s*\)?\s*of\s*(?:ETB\s*)?([\d,]+(?:\.\d+)?)/i,
       text
     ) ?? 0;
 
-  // Explicit total deducted, if present.
+  // --------------------------------------------------
+  // 7. TOTAL DEDUCTED
+  // --------------------------------------------------
+
   const totalDeducted = extractMoney(
-    /total(?:\s+of)?\s*ETB\s*\*?\s*([\d,]+(?:\.\d+)?)(?=\s|[,.]|$)/i,
+    /total(?:\s+of)?\s*ETB\s*([\d,]+(?:\.\d+)?)/i,
     text
   );
 
-  // Current account balance after the transaction.
+  // --------------------------------------------------
+  // 8. BALANCE AFTER TRANSACTION
+  // --------------------------------------------------
+
   const balanceAfter = extractMoney(
-    /your current balance is\s*ETB\s*\*?\s*([\d,]+(?:\.\d+)?)/i,
+    /your current balance is\s*ETB\s*([\d,]+(?:\.\d+)?)/i,
     text
   );
 
-  // Extract source account details.
-  const accountNumber = extractAccountNumber(text, [
-    /from account\s+([0-9*xX]+)/i,
-    /on your account\s+([0-9*xX]+)/i,
-    /your account\s+([0-9*xX]+)/i,
-    /account number\s*:?\s*([0-9*xX]+)/i,
-  ]);
+  // --------------------------------------------------
+  // 9. ACCOUNT NUMBER EXTRACTION
+  // --------------------------------------------------
 
-  // Extract destination account and recipient when present.
+  let accountNumber: string | null = null;
   let toAccountNumber: string | null = null;
-  let recipient: string | null = null;
 
-  const transferMatch = text.match(
-    /from account\s+([0-9*xX]+)\s+to account\s+([0-9*xX]+)\s*\(([^)]+)\)/i
-  );
+  if (type === "INCOME") {
+    /*
+     * Incoming:
+     *
+     * from account 17436 (Sender)
+     * to your account 1762
+     *
+     * The user's account is 1762.
+     */
 
-  if (transferMatch) {
-    toAccountNumber = extractAccountLastDigits(
-      transferMatch[2]
-    );
-
-    recipient = transferMatch[3].trim() || null;
+    accountNumber = extractAccountNumber(text, [
+      /to your account\s+([0-9*xX]+)/i,
+    ]);
   } else {
-    // Alternative wording: "to account ...", with an optional
-    // recipient name following the account number.
-    const destinationMatch = text.match(
-      /to account\s+([0-9*xX]+)/i
-    );
+    /*
+     * Outgoing transfer:
+     *
+     * from account 1762
+     * to account 8197
+     *
+     * accountNumber = 1762
+     * toAccountNumber = 8197
+     *
+     * Debit transaction:
+     *
+     * on your account 1762
+     *
+     * accountNumber = 1762
+     */
 
-    if (destinationMatch?.[1]) {
-      toAccountNumber = extractAccountLastDigits(
-        destinationMatch[1]
-      );
-    }
+    accountNumber = extractAccountNumber(text, [
+      /from account\s+([0-9*xX]+)/i,
+      /on your account\s+([0-9*xX]+)/i,
+    ]);
 
-    const recipientMatch = text.match(
-      /successfully transferred\s+ETB\s*\*?\s*[\d,]+(?:\.\d+)?\s+to\s+(.+?)(?=\s+(?:from account|on your account|your current balance|Service charge|VAT|Disaster Recovery|total of)\b|$)/i
-    );
-
-    if (recipientMatch?.[1]) {
-      recipient = recipientMatch[1]
-        .replace(/[.,;]+$/, "")
-        .trim() || null;
-    }
+    toAccountNumber = extractAccountNumber(text, [
+      /to account\s+([0-9*xX]+)/i,
+    ]);
   }
 
-  // Prefer the bank-provided total. If it is absent, calculate
-  // the estimated deduction from the transaction amount and fees.
-  //
-  // This fallback assumes the extracted fee values are additional
-  // charges and are not already included in transactionAmount.
+  // --------------------------------------------------
+  // 10. RECIPIENT
+  // --------------------------------------------------
+
+  let recipient: string | null = null;
+
+  if (type === "INCOME") {
+    // Sender name in received transaction.
+    recipient = extractRecipientFromAccount(
+      text.replace(
+        /from account\s+([0-9*xX]+)/i,
+        "from account $1"
+      )
+    );
+  } else {
+    // Destination recipient in outgoing transfer.
+    const transferRecipientMatch = text.match(
+      /to account\s+[0-9*xX]+\s*\(([^)]+)\)/i
+    );
+
+    recipient =
+      transferRecipientMatch?.[1]?.trim() || null;
+  }
+
+  // --------------------------------------------------
+  // 11. AMOUNT TO RECORD
+  // --------------------------------------------------
+
+  /*
+   * Income:
+   * Record received transaction amount.
+   *
+   * Expense:
+   * Prefer bank-provided total deducted.
+   * Otherwise calculate transaction amount + fees.
+   */
+
   const amount =
     type === "INCOME"
       ? transactionAmount
@@ -317,27 +381,40 @@ export const parseCbeSms = (
           ).toFixed(2)
         );
 
+  // --------------------------------------------------
+  // 12. RECEIPT URL AND TRANSACTION NUMBER
+  // --------------------------------------------------
+
   const receiptUrl = extractReceiptUrl(text);
 
   const transactionNumber =
-  extractTransactionNumber(receiptUrl);
+    extractTransactionNumber(receiptUrl);
 
+  // --------------------------------------------------
+  // 13. RETURN PARSED TRANSACTION
+  // --------------------------------------------------
 
   return {
     provider: "CBE",
     type,
     source: "SMS",
+
     transactionAmount,
     totalDeducted,
+
     serviceCharge,
     vat,
     disasterRecovery,
+
     amount,
+
     accountNumber,
     toAccountNumber,
+
     recipient,
+
+    transactionNumber,
     balanceAfter,
-    transactionNumber:transactionNumber,
-    receiptUrl: receiptUrl,
+    receiptUrl,
   };
 };

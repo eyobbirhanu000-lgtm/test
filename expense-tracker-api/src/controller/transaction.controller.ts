@@ -22,6 +22,7 @@ import { createHash } from "node:crypto";
 
 import { ExternalTransaction } from "../db/model";
 import { parseBankSMS, ParsedBankSMS} from "../services/sms.service";
+import mongoose from "mongoose";
 
 // --------------------------------------------------
 // TYPES
@@ -765,10 +766,17 @@ export const getTransactions = async (req: Request, res: Response) => {
 
 
 
-type ParsedBankIncominSMS = ParsedBankSMS & {
-  timestamp: Date;
-};
 
+
+
+
+
+
+
+type ParsedSms = ParsedBankSMS & {
+  timestamp: Date;
+  rawMessage: string;
+};
 const getAccountId =async(provider:typeof accounts.$inferSelect.accountProvider,userId:string,accountNum:string)=>{
   try {
 
@@ -800,716 +808,753 @@ const getAccountId =async(provider:typeof accounts.$inferSelect.accountProvider,
   }
 }
 
-export const createSMSTransaction =async(req:Request,res:Response)=>{
-  try {
 
+
+
+
+type IncomingSms = {
+  sender: string;
+  rawMessage: string;
+  timestamp: string | Date;
+};
+
+type SmsPair = {
+  expense: ParsedSms;
+  income: ParsedSms;
+};
+
+type ProcessResult = {
+  status: "created" | "duplicate" | "unprocessed" | "failed";
+  type?: "INCOME" | "EXPENSE" | "TRANSFER";
+  transactionId?: string;
+  message: string;
+};
+
+// --------------------------------------------------
+// HELPER 1: Normalize bank provider names
+// --------------------------------------------------
+
+function normalizeProvider(
+  provider: string
+): typeof accounts.$inferSelect.accountProvider {
+  const normalized = provider.trim().toUpperCase();
+
+  if (normalized === "DASHEN") {
+    return "DASHN";
+  }
+
+  return normalized as typeof accounts.$inferSelect.accountProvider;
+}
+
+// --------------------------------------------------
+// HELPER 2: Convert amounts to minor units for matching
+// --------------------------------------------------
+
+function toMinorUnits(amount: unknown): number | null {
+  const value = Number(amount);
+
+  if (!Number.isFinite(value) || value < 0) {
+    return null;
+  }
+
+  return Math.round(value * 100);
+}
+
+// --------------------------------------------------
+// HELPER 3: Check whether two SMS messages are a transfer
+// --------------------------------------------------
+
+function findTransferPair(messages: ParsedSms[]): SmsPair | null {
+  if (messages.length !== 2) {
+    return null;
+  }
+
+  const expense = messages.find((m) => m.type === "EXPENSE");
+  const income = messages.find((m) => m.type === "INCOME");
+
+  if (!expense || !income) {
+    return null;
+  }
+
+  const expenseAmount = toMinorUnits(expense.transactionAmount);
+  const incomeAmount = toMinorUnits(income.transactionAmount);
+
+  if (
+    expenseAmount === null ||
+    incomeAmount === null ||
+    expenseAmount !== incomeAmount
+  ) {
+    return null;
+  }
+
+  const timeDifference = Math.abs(
+    expense.timestamp.getTime() - income.timestamp.getTime()
+  );
+
+  const withinTwoMinutes = timeDifference <= 2 * 60 * 1000;
+
+  if (!withinTwoMinutes) {
+    return null;
+  }
+
+  return { expense, income };
+}
+
+// --------------------------------------------------
+// HELPER 4: Generate a stable reference ID
+// --------------------------------------------------
+
+function createSmsReference(messages: ParsedSms[]): string {
+  const referenceParts = messages
+    .map((message) =>
+      [
+        message.provider,
+        message.transactionNumber ?? "",
+        message.accountNumber ?? "",
+        message.timestamp.toISOString(),
+      ].join("|")
+    )
+    .sort();
+
+  const hash = createHash("sha256")
+    .update(referenceParts.join("||"))
+    .digest("hex");
+
+  return `SMS-${hash}`;
+}
+
+// --------------------------------------------------
+// HELPER 5: Get an account ID from the parsed SMS
+// --------------------------------------------------
+
+async function resolveSmsAccount(
+  message: ParsedSms,
+  userId: string
+): Promise<string | null> {
+  if (!message.accountNumber) {
+    return null;
+  }
+
+  const provider = normalizeProvider(message.provider);
+
+  return getAccountId(provider, userId, message.accountNumber);
+}
+
+// --------------------------------------------------
+// HELPER 6: Save one transaction
+// --------------------------------------------------
+
+async function saveSmsTransaction({
+  userId,
+  messages,
+  type,
+  accountId,
+  toAccountId,
+  amount,
+  balanceMessage,
+  transactedAt,
+}: {
+  userId: string;
+  messages: ParsedSms[];
+  type: "INCOME" | "EXPENSE" | "TRANSFER";
+  accountId: string;
+  toAccountId: string | null;
+  amount: string;
+  balanceMessage: ParsedSms;
+  transactedAt: Date;
+}) {
+  const referenceId = createSmsReference(messages);
+
+  // Check for an existing transaction before saving to MongoDB.
+  const existing = await db
+    .select({ id: transactions.id })
+    .from(transactions)
+    .where(
+      and(
+        eq(transactions.userId, userId),
+        eq(transactions.source, "SMS"),
+        eq(transactions.referenceId, referenceId)
+      )
+    )
+    .limit(1);
+
+  if (existing.length > 0) {
+    return {
+      duplicate: true,
+      transactionId: existing[0].id,
+    };
+  }
+
+  // Save the original SMS messages and parsed information in MongoDB.
+  const externalDoc = new ExternalTransaction({
+    userId,
+
+    sender: messages.map((m) => m.provider).join(", "),
+
+    rawMessage: messages
+      .map((m) => m.rawMessage)
+      .join("\n\n"),
+
+    parsedData: {
+      messages: messages.map((m) => ({
+        provider: m.provider,
+        accountNumber: m.accountNumber,
+        transactionAmount: m.transactionAmount,
+        totalDeducted: m.totalDeducted,
+        serviceCharge: m.serviceCharge,
+        vat: m.vat,
+        disasterRecovery: m.disasterRecovery,
+        recipient: m.recipient,
+        transactionNumber: m.transactionNumber,
+        source: m.source,
+        amount: m.amount,
+        receiptUrl: m.receiptUrl,
+        type: m.type,
+        timestamp: m.timestamp,
+      })),
+
+      coreType: type,
+      referenceId,
+    },
+
+    receivedAt: new Date(),
+  });
+
+  await externalDoc.save();
+
+  try {
+    const result = await db.transaction(async (tx) => {
+      // Check again inside the PostgreSQL transaction.
+      const duplicate = await tx
+        .select({ id: transactions.id })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.userId, userId),
+            eq(transactions.source, "SMS"),
+            eq(transactions.referenceId, referenceId)
+          )
+        )
+        .limit(1);
+
+      if (duplicate.length > 0) {
+        return {
+          duplicate: true,
+          transactionId: duplicate[0].id,
+        };
+      }
+
+      // Update account balances.
+      //
+      // For an expense, this must include the applicable fees.
+      // For a transfer, the helper must debit the sender correctly
+      // and credit the receiver with the actual transfer amount.
+      await updateAccountBalances(tx, {
+        userId,
+        accountId,
+        toAccountId: type === "TRANSFER" ? toAccountId : null,
+        categoryId: null,
+
+        amount: String(balanceMessage.transactionAmount),
+
+        type,
+
+        serviceCharge: balanceMessage.serviceCharge,
+        vat: balanceMessage.vat,
+        disasterRecovery: balanceMessage.disasterRecovery,
+        source: balanceMessage.source,
+      });
+
+      const [created] = await tx
+        .insert(transactions)
+        .values({
+          userId,
+          accountId,
+          toAccountId: type === "TRANSFER" ? toAccountId : null,
+          categoryId: null,
+          amount,
+          type,
+          source: "SMS",
+          referenceId,
+          externalDataId: externalDoc._id.toString(),
+          notes: balanceMessage.recipient
+            ? `Recipient: ${balanceMessage.recipient}`
+            : null,
+          transactedAt,
+        })
+        .returning({
+          id: transactions.id,
+        });
+
+      return {
+        duplicate: false,
+        transactionId: created.id,
+      };
+    });
+
+    if (result.duplicate) {
+      await ExternalTransaction.deleteOne({
+        _id: externalDoc._id,
+      });
+
+      return result;
+    }
+
+    return {
+      duplicate: false,
+      transactionId: result.transactionId,
+      externalDataId: externalDoc._id.toString(),
+      referenceId,
+    };
+  } catch (error) {
+    // Remove the MongoDB document if PostgreSQL fails.
+    try {
+      await ExternalTransaction.deleteOne({
+        _id: externalDoc._id,
+      });
+    } catch (cleanupError) {
+      console.error("Failed to clean up external SMS document:", cleanupError);
+    }
+
+    throw error;
+  }
+}
+
+// --------------------------------------------------
+// HELPER 7: Process one SMS as an individual transaction
+// --------------------------------------------------
+
+async function processIndividualSms(
+  message: ParsedSms,
+  userId: string
+): Promise<ProcessResult> {
+  const accountId = await resolveSmsAccount(message, userId);
+
+  if (!accountId) {
+    return {
+      status: "unprocessed",
+      message: `No matching account found for ${message.provider}`,
+    };
+  }
+
+  if (message.type !== "INCOME" && message.type !== "EXPENSE") {
+    return {
+      status: "unprocessed",
+      message: `Unsupported individual transaction type: ${message.type}`,
+    };
+  }
+
+  const amount = String(
+    message.amount ?? message.transactionAmount
+  );
+
+  const result = await saveSmsTransaction({
+    userId,
+    messages: [message],
+    type: message.type,
+    accountId,
+    toAccountId: null,
+    amount,
+    balanceMessage: message,
+    transactedAt: message.timestamp,
+  });
+
+  if (result.duplicate) {
+    return {
+      status: "duplicate",
+      transactionId: result.transactionId,
+      message: "This SMS transaction has already been recorded",
+    };
+  }
+
+  return {
+    status: "created",
+    type: message.type,
+    transactionId: result.transactionId,
+    message: "Transaction recorded successfully",
+  };
+}
+
+// --------------------------------------------------
+// MAIN CONTROLLER
+// --------------------------------------------------
+
+export const createSMSTransaction = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+    // 1. Authentication
     const userId = req.user?.id;
 
     if (!userId) {
-      return res.status(401).json({ message: "Unauthorized" });
+      return res.status(401).json({
+        message: "Unauthorized",
+      });
     }
 
-    const {sms} = req.body;
+    // 2. Validate request
+    const { sms } = req.body ?? {};
 
-
-    if(
+    if (
       !Array.isArray(sms) ||
       sms.length < 1 ||
       sms.length > 2
-    ){
-      return res.status(400).json({ message:"Request body must be an array containing one or two SMS messages"});
+    ) {
+      return res.status(400).json({
+        message:
+          "Request body must contain one or two SMS messages",
+      });
     }
 
-    const incomingSmmParsedInfo:ParsedBankIncominSMS[]=[];
-
-    for (const s of sms) {
-      const parsedInfo = parseBankSMS(
-        s.rawMessage,
-        s.sender
-      );
-
-      if (!parsedInfo) {
-        return res.status(422).json({
-          message: `Unsupported bank SMS format for sender ${s.sender}`,
+    for (const item of sms) {
+      if (
+        !item ||
+        typeof item.sender !== "string" ||
+        typeof item.rawMessage !== "string" ||
+        !item.rawMessage.trim() ||
+        !item.sender.trim() ||
+        !item.timestamp
+      ) {
+        return res.status(400).json({
+          message: "Each SMS must have sender, rawMessage, and timestamp",
         });
       }
 
-      const timestamp = new Date(s.timestamp);
-
-      if (Number.isNaN(timestamp.getTime())) {
+      if (Number.isNaN(new Date(item.timestamp).getTime())) {
         return res.status(400).json({
           message: "Invalid SMS timestamp",
         });
       }
+    }
 
-      incomingSmmParsedInfo.push({
-        ...parsedInfo,
-        timestamp,
+    // 3. Parse incoming messages
+    const parsedMessages: ParsedSms[] = [];
+    const parseFailures: Array<{
+      sender: string;
+      message: string;
+    }> = [];
+
+    for (const item of sms as IncomingSms[]) {
+      const parsed = parseBankSMS(
+        item.rawMessage,
+        item.sender
+      );
+
+      if (!parsed) {
+        parseFailures.push({
+          sender: item.sender,
+          message: "Unsupported bank SMS format",
+        });
+
+        continue;
+      }
+
+      parsedMessages.push({
+        ...parsed,
+        timestamp: new Date(item.timestamp),
+        rawMessage: item.rawMessage,
+      } as ParsedSms);
+    }
+
+    if (parsedMessages.length === 0) {
+      return res.status(422).json({
+        message: "No SMS messages could be parsed",
+        failures: parseFailures,
       });
     }
 
+    // 4. Check whether the messages form a transfer
+    const paired = findTransferPair(parsedMessages);
 
+    const outcomes: ProcessResult[] = [];
+    const processedMessages = new Set<ParsedSms>();
 
-  // console.log(incomingSmmParsedInfo);
+    // 5. Process a matched transfer
+    if (paired) {
+      const [expenseAccount, incomeAccount] = await Promise.all([
+        resolveSmsAccount(paired.expense, userId),
+        resolveSmsAccount(paired.income, userId),
+      ]);
 
-    let paired: {
-      expense: ParsedBankIncominSMS;
-      income: ParsedBankIncominSMS;
-    } | null = null;
-
-    if(incomingSmmParsedInfo.length === 2 && incomingSmmParsedInfo[0] && incomingSmmParsedInfo[1]){
-      const [a,b] = incomingSmmParsedInfo;
-
-      const expense = a.type === "EXPENSE"?a:b.type==="EXPENSE"?b:null;
-      const income = a.type === "INCOME"?a:b.type==="INCOME"?b:null;
-
-      if(expense && income){
-        const smaeTransactionAmount = Math.round(expense.transactionAmount) === Math.round(income.transactionAmount);
-        const closeTimestamp =
-            Math.abs(
-              expense.timestamp.getTime() -
-                income.timestamp.getTime()
-            ) <=
-            2 * 60 * 1000;
-
-          if (smaeTransactionAmount && closeTimestamp) {
-            paired = { expense, income };
-          }
-      }
-      
-    }
-
-
-    if(paired){
-      const incomeProvider = paired.income.provider === "DASHEN" ? "DASHN" : paired.income.provider;
-      const expenseProvider = paired.expense.provider === "DASHEN" ? "DASHN" : paired.expense.provider;
-      const incomeAccount = paired.income.accountNumber
-        ?await getAccountId(incomeProvider, userId, paired.income.accountNumber)
-        : null;
-      const expenseAccount = paired.expense.accountNumber
-        ? await getAccountId(expenseProvider, userId, paired.expense.accountNumber)
-        : null;
-
-      if(incomeAccount && expenseAccount){
-
-        const {
-          transactionAmount,
-          totalDeducted,
-          serviceCharge,
-          vat,
-          disasterRecovery,
-          recipient,
-          transactionNumber,
-          source,
-          amount,
-          receiptUrl:expenseReceiptUrl,
-        } = paired.expense;
-
-        const type = "TRANSFER";
-        const {receiptUrl:incomeReceiptUrl} = paired.income;
-          const externalDoc = new ExternalTransaction({
-            userId,
-            rawMessage: [...sms].map((m) => m.rawMessage).join("\n\n"),
-            parsedData: {
-              transactionAmount,
-              totalDeducted,
-              serviceCharge,
-              vat,
-              disasterRecovery,
-              recipient,
-              transactionNumber,
-              receiptUrl:[incomeReceiptUrl,expenseReceiptUrl]
-            }
-          });
-
-          const savedDoc = await externalDoc.save();
-
-          const externalDataId = savedDoc._id.toString();
-
-          const expenseTransactionNumber =
-          paired.expense.transactionNumber;
-
-          const incomeTransactionNumber =
-          paired.income.transactionNumber;
-
-          const referenceId = `SMS-${createHash("sha256")
-            .update(
-              [
-                paired.expense.provider,
-                paired.income.provider,
-                expenseTransactionNumber ?? "",
-                incomeTransactionNumber ?? "",
-                paired.expense.timestamp.toISOString(),
-              ].join("|")
-            )
-            .digest("hex")}`;
-              
-
-
-          try {
-            const result = await db.transaction(async (tx) => {
-
-
-              const duplicate = await tx
-              .select({ id: transactions.id })
-              .from(transactions)
-              .where(
-                and(
-                  eq(transactions.userId, userId),
-                  eq(transactions.source, "SMS"),
-                  eq(transactions.referenceId, referenceId)
-                )
-              )
-              .limit(1);
-
-              if (duplicate.length) {
-                return {
-                  duplicate: true,
-                  transactionId: duplicate[0].id,
-                };
-              }
-            
-              await updateAccountBalances(tx, {
-                userId,
-                accountId:expenseAccount,
-                toAccountId: type === "TRANSFER" ? incomeAccount : null,
-                categoryId: null,
-                amount:`${transactionAmount}`,
-                type,
-                serviceCharge,
-                vat,
-                disasterRecovery,
-                source
-              });
-
-
-              const [created] = await tx
-                .insert(transactions)
-                .values({
-                  userId,
-                  accountId:expenseAccount,
-                  toAccountId: type === "TRANSFER" ? incomeAccount : null,
-                  categoryId: null,
-                  amount: `${amount}`,
-                  type:type,
-                  source: "SMS",
-                  referenceId:referenceId,
-                  externalDataId: externalDataId,
-                  notes:null,
-                  transactedAt:paired.expense.timestamp
-                })
-                .returning({ id: transactions.id });
-
-              return {
-                duplicate: false,
-                transactionId: created.id,
-              };
-            });
-
-            if (result.duplicate) {
-              await ExternalTransaction.deleteOne({
-                _id: externalDoc._id,
-              });
-
-              return res.status(200).json({
-                transactionId: result.transactionId,
-                message: "This SMS transaction has already been recorded",
-              });
-            }
-
-            const transaction ={
-              transactionId: result.transactionId,
-              amount:amount,
-              type:type,
-              accountId:expenseAccount,
-              toAccountId: type === "TRANSFER" ? incomeAccount : null,
-              referenceId:referenceId,
-              externalDataId: externalDoc._id.toString(),
-              transactedAt:paired.expense.timestamp,
-            }
-
-
-          // This update requires transactionId to exist in the Mongoose schema.
-          return res.status(201).json({message:"transaction created successfuly",transaction});
-            
-          
-          } catch (error) {
-            await ExternalTransaction.deleteOne({
-              _id: externalDoc._id,
-            });
-            throw error;
-          }
-      }
-
-      if(incomeAccount && !expenseAccount){
-        const {
-          transactionAmount,
-          totalDeducted,
-          serviceCharge,
-          vat,
-          disasterRecovery,
-          recipient,
-          transactionNumber,
-          source,
-          amount,
-          receiptUrl,
-          type,
-          provider
-        } = paired.income;
-
-        const externalDoc = new ExternalTransaction({
+      // Both accounts exist: save one TRANSFER.
+      if (expenseAccount && incomeAccount) {
+        const result = await saveSmsTransaction({
           userId,
-          rawMessage: [...sms].find((s) => s.sender?.toUpperCase() === provider.toUpperCase())?.rawMessage,
-          parsedData: {
-              transactionAmount,
-              totalDeducted,
-              serviceCharge,
-              vat,
-              disasterRecovery,
-              recipient,
-              transactionNumber,
-              receiptUrl:receiptUrl
-            }
-        })
+          messages: [paired.expense, paired.income],
+          type: "TRANSFER",
+          accountId: expenseAccount,
+          toAccountId: incomeAccount,
 
-        const savedDoc = await externalDoc.save();
+          // Keep the transfer's transaction amount consistent
+          // with the expense-side parsed amount.
+          amount: String(
+            paired.expense.amount ??
+              paired.expense.transactionAmount
+          ),
 
-        const externalDataId = savedDoc._id.toString();
-
-        const referenceId = `SMS-${createHash("sha256")
-            .update(
-              [
-                paired.income.provider,
-                transactionNumber ?? "",
-                paired.income.timestamp.toISOString(),
-              ].join("|")
-            )
-            .digest("hex")}`;
-
-
-            try {
-              const result = await db.transaction(async (tx) => {
-
-
-                const duplicate = await tx
-                .select({ id: transactions.id })
-                .from(transactions)
-                .where(
-                  and(
-                    eq(transactions.userId, userId),
-                    eq(transactions.source, "SMS"),
-                    eq(transactions.referenceId, referenceId)
-                  )
-                )
-                .limit(1);
-
-                if (duplicate.length) {
-                  return {
-                    duplicate: true,
-                    transactionId: duplicate[0].id,
-                  };
-                }
-              
-                await updateAccountBalances(tx, {
-                  userId,
-                  accountId:incomeAccount,
-                  toAccountId:null,
-                  categoryId: null,
-                  amount:`${transactionAmount}`,
-                  type,
-                  serviceCharge,
-                  vat,
-                  disasterRecovery,
-                  source
-                });
-
-
-                const [created] = await tx
-                  .insert(transactions)
-                  .values({
-                    userId,
-                    accountId:incomeAccount,
-                    toAccountId: null,
-                    categoryId: null,
-                    amount: `${amount}`,
-                    type:type,
-                    source: "SMS",
-                    referenceId:referenceId,
-                    externalDataId: externalDataId,
-                    notes:null,
-                    transactedAt:paired.expense.timestamp
-                  })
-                  .returning({ id: transactions.id });
-
-                return {
-                  duplicate: false,
-                  transactionId: created.id,
-                };
-              });
-
-              if (result.duplicate) {
-                await ExternalTransaction.deleteOne({
-                  _id: externalDoc._id,
-                });
-
-                console.log(result.duplicate)
-
-                return res.status(200).json({
-                  transactionId: result.transactionId,
-                  message: "This SMS transaction has already been recorded",
-                });
-              }
-
-            const transaction ={
-              transactionId: result.transactionId,
-              amount:amount,
-              type:type,
-              accountId:incomeAccount,
-              toAccountId: null,
-              referenceId:referenceId,
-              externalDataId: externalDoc._id.toString(),
-              transactedAt:paired.income.timestamp,
-            }
-
-
-          // This update requires transactionId to exist in the Mongoose schema.
-          return res.status(201).json({message:"transaction created successfuly",transaction});
-            
-          
-          } catch (error) {
-            await ExternalTransaction.deleteOne({
-              _id: externalDoc._id,
-            });
-            throw error;
-          }
-
-
-
-      }
-      if(expenseAccount && !incomeAccount){
-
-        console.log("hi")
-        const {
-          transactionAmount,
-          totalDeducted,
-          serviceCharge,
-          vat,
-          disasterRecovery,
-          recipient,
-          transactionNumber,
-          source,
-          amount,
-          receiptUrl,
-          type,
-          provider
-        } = paired.expense;
-
-        const externalDoc = new ExternalTransaction({
-          userId,
-          rawMessage: [...sms].find((s) => s.sender?.toUpperCase() === provider.toUpperCase())?.rawMessage,
-          parsedData: {
-              transactionAmount,
-              totalDeducted,
-              serviceCharge,
-              vat,
-              disasterRecovery,
-              recipient,
-              transactionNumber,
-              receiptUrl:receiptUrl
-            }
-        })
-
-        const savedDoc = await externalDoc.save();
-
-        const externalDataId = savedDoc._id.toString();
-
-        const referenceId = `SMS-${createHash("sha256")
-            .update(
-              [
-                paired.expense.provider,
-                transactionNumber ?? "",
-                paired.expense.timestamp.toISOString(),
-              ].join("|")
-            )
-            .digest("hex")}`;
-
-
-            try {
-              const result = await db.transaction(async (tx) => {
-
-
-                const duplicate = await tx
-                .select({ id: transactions.id })
-                .from(transactions)
-                .where(
-                  and(
-                    eq(transactions.userId, userId),
-                    eq(transactions.source, "SMS"),
-                    eq(transactions.referenceId, referenceId)
-                  )
-                )
-                .limit(1);
-
-                if (duplicate.length) {
-                  return {
-                    duplicate: true,
-                    transactionId: duplicate[0].id,
-                  };
-                }
-              
-                await updateAccountBalances(tx, {
-                  userId,
-                  accountId:expenseAccount,
-                  toAccountId:null,
-                  categoryId: null,
-                  amount:`${transactionAmount}`,
-                  type,
-                  serviceCharge,
-                  vat,
-                  disasterRecovery,
-                  source
-                });
-
-
-                const [created] = await tx
-                  .insert(transactions)
-                  .values({
-                    userId,
-                    accountId:expenseAccount,
-                    toAccountId: null,
-                    categoryId: null,
-                    amount: `${amount}`,
-                    type:type,
-                    source: "SMS",
-                    referenceId:referenceId,
-                    externalDataId: externalDataId,
-                    notes:null,
-                    transactedAt:incomingSmmParsedInfo[0].timestamp
-                  })
-                  .returning({ id: transactions.id });
-
-                return {
-                  duplicate: false,
-                  transactionId: created.id,
-                };
-              });
-
-              if (result.duplicate) {
-                await ExternalTransaction.deleteOne({
-                  _id: externalDoc._id,
-                });
-
-                console.log(result.duplicate)
-
-                return res.status(200).json({
-                  transactionId: result.transactionId,
-                  message: "This SMS transaction has already been recorded",
-                });
-              }
-
-            const transaction ={
-              transactionId: result.transactionId,
-              amount:amount,
-              type:type,
-              accountId:expenseAccount,
-              toAccountId: null,
-              referenceId:referenceId,
-              externalDataId: externalDoc._id.toString(),
-              transactedAt:incomingSmmParsedInfo[0].timestamp,
-            }
-
-
-
-          // This update requires transactionId to exist in the Mongoose schema.
-          return res.status(201).json({message:"transaction created successfuly",transaction});
-            
-          
-          } catch (error) {
-            await ExternalTransaction.deleteOne({
-              _id: externalDoc._id,
-            });
-            throw error;
-          }
-
-
-
-      }
-
-    }
-
-
-
-
-    
-
-    if(
-      incomingSmmParsedInfo.length === 1 &&
-      incomingSmmParsedInfo[0] &&
-      incomingSmmParsedInfo[0].accountNumber !== null
-    ){
-      const accountId = await getAccountId(
-        incomingSmmParsedInfo[0].provider === "DASHEN" ? "DASHN" : incomingSmmParsedInfo[0].provider,
-        userId,
-        incomingSmmParsedInfo[0].accountNumber
-      );
-
-      if(accountId){
-        const {
-          transactionAmount,
-          totalDeducted,
-          serviceCharge,
-          vat,
-          disasterRecovery,
-          recipient,
-          transactionNumber,
-          source,
-          amount,
-          receiptUrl,
-          type
-        } = incomingSmmParsedInfo[0];
-
-        console.log("HI")
-
-        const externalDoc = new ExternalTransaction({
-          userId,
-          rawMessage: [...sms][0]?.rawMessage,
-          parsedData: {
-              transactionAmount,
-              totalDeducted,
-              serviceCharge,
-              vat,
-              disasterRecovery,
-              recipient,
-              transactionNumber,
-              receiptUrl:receiptUrl
-            }
+          // The expense SMS contains the sender's fee information.
+          balanceMessage: paired.expense,
+          transactedAt: paired.expense.timestamp,
         });
 
-
-
-        const savedDoc = await externalDoc.save();
-
-        const externalDataId = savedDoc._id.toString();
-
-        const referenceId = `SMS-${createHash("sha256")
-            .update(
-              [
-                incomingSmmParsedInfo[0].provider,
-                transactionNumber ?? "",
-                incomingSmmParsedInfo[0].timestamp.toISOString(),
-              ].join("|")
-            )
-            .digest("hex")}`;
-
-
-            try {
-              const result = await db.transaction(async (tx) => {
-
-
-                const duplicate = await tx
-                .select({ id: transactions.id })
-                .from(transactions)
-                .where(
-                  and(
-                    eq(transactions.userId, userId),
-                    eq(transactions.source, "SMS"),
-                    eq(transactions.referenceId, referenceId)
-                  )
-                )
-                .limit(1);
-
-                if (duplicate.length) {
-                  return {
-                    duplicate: true,
-                    transactionId: duplicate[0].id,
-                  };
-                }
-              
-                await updateAccountBalances(tx, {
-                  userId,
-                  accountId,
-                  toAccountId:null,
-                  categoryId: null,
-                  amount:`${transactionAmount}`,
-                  type,
-                  serviceCharge,
-                  vat,
-                  disasterRecovery,
-                  source
-                });
-
-
-                const [created] = await tx
-                  .insert(transactions)
-                  .values({
-                    userId,
-                    accountId,
-                    toAccountId: null,
-                    categoryId: null,
-                    amount: `${amount}`,
-                    type:type,
-                    source: "SMS",
-                    referenceId:referenceId,
-                    externalDataId: externalDataId,
-                    notes:null,
-                    transactedAt:incomingSmmParsedInfo[0].timestamp
-                  })
-                  .returning({ id: transactions.id });
-
-                return {
-                  duplicate: false,
-                  transactionId: created.id,
-                };
-              });
-
-              if (result.duplicate) {
-                await ExternalTransaction.deleteOne({
-                  _id: externalDoc._id,
-                });
-
-                console.log(result.duplicate)
-
-                return res.status(200).json({
-                  transactionId: result.transactionId,
-                  message: "This SMS transaction has already been recorded",
-                });
+        outcomes.push(
+          result.duplicate
+            ? {
+                status: "duplicate",
+                transactionId: result.transactionId,
+                message: "Transfer has already been recorded",
               }
+            : {
+                status: "created",
+                type: "TRANSFER",
+                transactionId: result.transactionId,
+                message: "Transfer recorded successfully",
+              }
+        );
 
-            const transaction ={
-              transactionId: result.transactionId,
-              amount:amount,
-              type:type,
-              accountId,
-              toAccountId: null,
-              referenceId:referenceId,
-              externalDataId: externalDoc._id.toString(),
-              transactedAt:incomingSmmParsedInfo[0].timestamp,
-            }
+        processedMessages.add(paired.expense);
+        processedMessages.add(paired.income);
+      }
 
+      // Only the receiving account exists.
+      else if (incomeAccount) {
+        const result = await processIndividualSms(
+          paired.income,
+          userId
+        );
 
+        outcomes.push(result);
 
-          // This update requires transactionId to exist in the Mongoose schema.
-          return res.status(201).json({message:"transaction created successfuly",transaction});
-            
-          
-          } catch (error) {
-            await ExternalTransaction.deleteOne({
-              _id: externalDoc._id,
-            });
-            throw error;
-          }
+        processedMessages.add(paired.income);
+      }
 
+      // Only the sending account exists.
+      else if (expenseAccount) {
+        const result = await processIndividualSms(
+          paired.expense,
+          userId
+        );
+
+        outcomes.push(result);
+
+        processedMessages.add(paired.expense);
+      }
+
+      // Neither account exists.
+      else {
+        outcomes.push({
+          status: "unprocessed",
+          message: "Neither transfer account could be matched",
+        });
       }
     }
 
+    // 6. Process every message that was not part of a saved transfer.
+    //
+    // This also handles two messages that do not match as a transfer.
+    for (const message of parsedMessages) {
+      if (processedMessages.has(message)) {
+        continue;
+      }
 
+      const result = await processIndividualSms(
+        message,
+        userId
+      );
 
-  // return res.status(201).json({message:"Transaction Created successfully"})
-    
+      outcomes.push(result);
+    }
+
+    // 7. Return a summary
+    const created = outcomes.filter(
+      (item) => item.status === "created"
+    ).length;
+
+    const duplicates = outcomes.filter(
+      (item) => item.status === "duplicate"
+    ).length;
+
+    const unprocessed = outcomes.filter(
+      (item) => item.status === "unprocessed"
+    ).length;
+
+    const failed = outcomes.filter(
+      (item) => item.status === "failed"
+    ).length;
+
+    return res.status(created > 0 ? 201 : 200).json({
+      message: "SMS processing completed",
+      summary: {
+        received: sms.length,
+        parsed: parsedMessages.length,
+        created,
+        duplicates,
+        unprocessed,
+        failed,
+      },
+      transactions: outcomes,
+      parseFailures,
+    });
   } catch (error) {
-    return sendTransactionError(res, error);
+    console.error("SMS transaction controller error:", error);
+
+    return res.status(500).json({
+      message: "Failed to process SMS transactions",
+    });
   }
-}
+};
 
 
 
+
+
+
+export const getTransactionDetail = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+    const userId = req.user?.id;
+    const { id } = req.params;
+
+    // 1. Validate authentication
+    if (!userId) {
+      return res.status(401).json({
+        message: "Unauthorized",
+      });
+    }
+
+    // 2. Validate transaction ID
+    if (typeof id !== "string" || !id) {
+      return res.status(400).json({
+        message: "Transaction ID is required",
+      });
+    }
+
+    // 3. Alias destination account
+    const toAccount = alias(accounts, "to_account");
+
+    // 4. Fetch transaction from PostgreSQL
+    const [transaction] = await db
+      .select({
+        id: transactions.id,
+        amount: transactions.amount,
+        type: transactions.type,
+        source: transactions.source,
+        referenceId: transactions.referenceId,
+        externalDataId: transactions.externalDataId,
+        notes: transactions.notes,
+        transactedAt: transactions.transactedAt,
+        createdAt: transactions.createdAt,
+        updatedAt: transactions.updatedAt,
+
+        accountId: accounts.id,
+        accountName: accounts.accountName,
+        accountProvider:accounts.accountProvider,
+
+        toAccountId: toAccount.id,
+        toAccountName: toAccount.accountName,
+        toAccountProvider:toAccount.accountProvider,
+
+        categoryId: categories.id,
+        categoryName: categories.name,
+      })
+      .from(transactions)
+      .leftJoin(
+        accounts,
+        eq(transactions.accountId, accounts.id)
+      )
+      .leftJoin(
+        toAccount,
+        eq(transactions.toAccountId, toAccount.id)
+      )
+      .leftJoin(
+        categories,
+        eq(transactions.categoryId, categories.id)
+      )
+      .where(
+        and(
+          eq(transactions.id, id),
+          eq(transactions.userId, userId)
+        )
+      )
+      .limit(1);
+
+    // 5. Check transaction existence
+    if (!transaction) {
+      return res.status(404).json({
+        message: "Transaction not found",
+      });
+    }
+
+    // 6. Fetch MongoDB external transaction data
+    let externalData = null;
+
+    if (
+      transaction.externalDataId &&
+      mongoose.Types.ObjectId.isValid(transaction.externalDataId)
+    ) {
+      try {
+        externalData = await ExternalTransaction.findById(
+          transaction.externalDataId
+        )
+          .select("sender rawMessage parsedData receivedAt createdAt")
+          .lean();
+      } catch (mongoError) {
+        console.error(
+          "Error fetching external transaction data:",
+          mongoError
+        );
+      }
+    }
+
+    // 7. Build response
+    return res.status(200).json({
+      message: "Transaction details fetched successfully",
+
+      transaction: {
+        id: transaction.id,
+        amount: transaction.amount,
+        type: transaction.type,
+        source: transaction.source,
+        referenceId: transaction.referenceId,
+        notes: transaction.notes,
+        transactedAt: transaction.transactedAt,
+        createdAt: transaction.createdAt,
+        updatedAt: transaction.updatedAt,
+
+        account: transaction.accountId
+          ? {
+              id: transaction.accountId,
+              accountName: transaction.accountName,
+              accountProvider: transaction.accountProvider,
+            }
+          : null,
+
+        toAccount: transaction.toAccountId
+          ? {
+              id: transaction.toAccountId,
+              accountName: transaction.toAccountName,
+              accountProvider: transaction.toAccountProvider,
+            }
+          : null,
+
+        category: transaction.categoryId
+          ? {
+              id: transaction.categoryId,
+              name: transaction.categoryName,
+            }
+          : null,
+
+        externalData: externalData ?? null,
+      },
+    });
+  } catch (error) {
+    console.error("Error on getTransactionDetail:", error);
+
+    return res.status(500).json({
+      message: "Internal server error",
+    });
+  }
+};

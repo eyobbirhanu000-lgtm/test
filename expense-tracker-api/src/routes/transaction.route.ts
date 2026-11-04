@@ -1,11 +1,13 @@
 import { Router } from "express";
 import { protectRoute } from "../middleware/auth.middleware";
-import { createManualTransaction, getTransactions,createSmsTransaction, createSMSTransaction, } from "../controller/transaction.controller";
+import { createManualTransaction, getTransactions, createSMSTransaction, getTransactionDetail, } from "../controller/transaction.controller";
 
 const router = Router();
 
 router.post("/manual",protectRoute,createManualTransaction);
 router.post("/from-sms",protectRoute,createSMSTransaction);
+
+router.get("/:id",protectRoute,getTransactionDetail);
 
 router.get("/",protectRoute,getTransactions);
 

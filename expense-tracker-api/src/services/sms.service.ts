@@ -15,6 +15,7 @@ export const parseBankSMS = (
 ) => {
   const normalizedMessage = message.toLowerCase();
   const normalizedSender = sender?.toLowerCase() ?? "";
+  console.log(normalizedSender)
 
   // CBE
   if (
@@ -38,10 +39,10 @@ export const parseBankSMS = (
 
   // Telebirr
   if (
-    normalizedSender.includes("127") ||
-    normalizedSender.includes("telebirr") ||
+    (normalizedSender.includes("127") ||
+    normalizedSender.includes("telebirr") ) &&(
     normalizedMessage.includes("telebirr") ||
-    normalizedMessage.includes("ethio telecom")
+    normalizedMessage.includes("ethio telecom"))
   ) {
     return parseTelebirrSms(message);
   }
@@ -52,26 +53,35 @@ export const parseBankSMS = (
     normalizedSender.includes("abyssinia") ||
     normalizedMessage.includes("bank of abyssinia")
   ) {
-    return parseBoaSms(message);
+    const data =  parseBoaSms(message);
+    console.log(data);
+    return data;
   }
 
   // Zemen Bank
   if (
-    normalizedSender.includes("zemen") ||
+    normalizedSender.includes("zemen") &&
     normalizedMessage.includes("zemen bank")
   ) {
-    return parseZemenSms(message);
+    const data = parseZemenSms(message);
+    console.log(data)
+    return data;
   }
 
   return null;
 };
 
 
-// const sender = "dashen";
-// const message = "Dear Customer, your account '5021**011' is credited with ETB 405.75 on 29/04/2026 at 05:15:16 PM. Your current balance is ETB 22,039.72.Dashen Bank - Always one step ahead!.Feedback: https://forms.gle/VUEBDtQu2WFg8VBJ9"
+const sender = "boa";
+const message = `Dear Rodas, your account 1*****81 was debited with ETB 13,058.00. Available Balance: ETB 48.50.
+Receipt: https://cs.bankofabyssinia.com/slip/?trx=FT26296Y2QS698381
+Feedback: https://cs.bankofabyssinia.com/cs/?trx=DFT26296Y2QS6
+Link your Fayda: https://cs.bankofabyssinia.com/fayda_connect 
+For help, call 8397 (24/7 Toll-Free). Bank of Abyssinia.`
 
-// parseBankSMS(message,sender);
+parseBankSMS(message,sender);
 
 export type ParsedBankSMS = NonNullable<
   ReturnType<typeof parseBankSMS>
->;
+>
+
