@@ -8,6 +8,7 @@ import accountsRouter from './routes/accounts.route';
 import categoriesRouter from './routes/categories.route';
 import transactionsRouter from './routes/transaction.route';
 import subscriptionsRouter from './routes/subscriptions.route';
+import analyticsRoutes from "./routes/analytics.routes";
 import { connectMongoDB } from './db/dbConfig';
 
 
@@ -27,6 +28,7 @@ app.use("/api/v1/accounts",accountsRouter);
 app.use("/api/v1/categories",categoriesRouter);
 app.use("/api/v1/transactions",transactionsRouter);
 app.use("/api/v1/subscriptions",subscriptionsRouter);
+app.use("/api/v1/analytics", analyticsRoutes);
 
 app.get('/', (req: Request, res: Response) => {
   res.send('Hello from TypeScript Express Server!');
