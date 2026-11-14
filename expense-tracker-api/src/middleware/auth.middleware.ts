@@ -15,7 +15,11 @@ declare global {
 }
 
 export const protectRoute = async (req: Request, res: Response, next: NextFunction) => {
+
+
   try {
+
+    
     const token = req.header("Authorization")?.replace("Bearer ", "");
 
     if (!token) {

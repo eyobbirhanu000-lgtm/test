@@ -1,9 +1,11 @@
 import { Request,Response } from "express"
-import { users } from "../db/schema";
+import { users ,oauthAccounts} from "../db/schema";
 import { db } from "../db";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcrypt";
+import { randomUUID } from "crypto";
+import { verifyGoogleToken } from "../services/googleAuth.service"; 
 
 const generateToken=(userId:string)=>{
     const secret = process.env.JWT_SECRET;
@@ -97,6 +99,12 @@ export const login=async (req:Request,res:Response)=>{
             })
         }
 
+
+        if (!user[0].password) {
+            return res.status(400).json({
+                message: "Invalid credentials",
+            });
+        }
         const isMatch = await bcrypt.compare(password, user[0].password);
 
         if(!isMatch){
@@ -126,6 +134,8 @@ export const login=async (req:Request,res:Response)=>{
         })
     }
 }
+
+
 export const getMe = async (req: Request, res: Response) => {
    try{
 
@@ -137,3 +147,221 @@ export const getMe = async (req: Request, res: Response) => {
         res.status(500).json({message:"Internal server error"})
    }
 };
+
+
+
+
+
+// Helper: find an existing user through Google identity
+const findGoogleUser = async (googleId: string) => {
+  const [account] = await db
+    .select()
+    .from(oauthAccounts)
+    .where(
+      and(
+        eq(oauthAccounts.provider, "GOOGLE"),
+        eq(oauthAccounts.providerAccountId, googleId)
+      )
+    )
+    .limit(1);
+
+  if (!account) return null;
+
+  const [user] = await db
+    .select()
+    .from(users)
+    .where(eq(users.id, account.userId))
+    .limit(1);
+
+  return user ?? null;
+};
+
+export const googleLogin = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+    const { idToken } = req.body;
+
+    if (!idToken || typeof idToken !== "string") {
+      return res.status(400).json({
+        message: "Google ID token is required",
+      });
+    }
+
+    // 1. Verify Google identity
+    const googleUser = await verifyGoogleToken(idToken);
+
+    // 2. Check existing Google account
+    let user = await findGoogleUser(googleUser.googleId);
+
+    if (!user) {
+      // 3. Check existing email account
+      const [existingEmail] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, googleUser.email))
+        .limit(1);
+
+      if (existingEmail) {
+        return res.status(409).json({
+          message:
+            "An account already exists with this email. Please log in using your existing method.",
+          code: "GOOGLE_ACCOUNT_LINK_REQUIRED",
+        });
+      }
+
+      try {
+        // 4. Create user and OAuth identity atomically
+        user = await db.transaction(async (tx) => {
+          const [newUser] = await tx
+            .insert(users)
+            .values({
+              email: googleUser.email,
+              username: `g_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+              password: null,
+            })
+            .returning();
+
+          await tx.insert(oauthAccounts).values({
+            userId: newUser.id,
+            provider: "GOOGLE",
+            providerAccountId: googleUser.googleId,
+          });
+
+          return newUser;
+        });
+      } catch (error: any) {
+        // A concurrent request might have created
+        // the same Google identity.
+        if (error?.code === "23505") {
+          user = await findGoogleUser(googleUser.googleId);
+
+          if (!user) {
+            const [emailUser] = await db
+              .select()
+              .from(users)
+              .where(eq(users.email, googleUser.email))
+              .limit(1);
+
+            if (emailUser) {
+              return res.status(409).json({
+                message: "An account already exists with this email.",
+                code: "GOOGLE_ACCOUNT_LINK_REQUIRED",
+              });
+            }
+
+            throw error;
+          }
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    if (!user) {
+      throw new Error("Unable to resolve Google user");
+    }
+
+    // 5. Generate your existing JWT
+    const token = generateToken(user.id);
+
+    return res.status(200).json({
+      message: "Google login successful",
+      user: {
+        id: user.id,
+        email: user.email,
+        username: user.username,
+        createdAt: user.createdAt,
+        updatedAt: user.updatedAt,
+      },
+      token,
+    });
+  } catch (error) {
+    console.error("Google login error:", error);
+
+    return res.status(500).json({
+      message: "Unable to authenticate with Google",
+    });
+  }
+};
+
+
+
+export const linkGoogleAccount = async (
+  req: Request,
+  res: Response
+) => {
+  try {
+
+
+   if (!req.user) {
+        return res.status(401).json({
+            message: "Authentication required",
+        });
+    } 
+    const { idToken } = req.body;
+
+    if (!idToken || typeof idToken !== "string") {
+      return res.status(400).json({
+        message: "Google ID token is required",
+      });
+    }
+
+    const googleUser = await verifyGoogleToken(idToken);
+
+    // req.user comes from your existing protectRoute middleware
+    const currentUser = req.user;
+
+    if (!currentUser) {
+      return res.status(401).json({
+        message: "Authentication required",
+      });
+    }
+
+    // Require the Google email to match the
+    // authenticated user's verified email.
+    if (
+      googleUser.email !== currentUser.email.toLowerCase()
+    ) {
+      return res.status(403).json({
+        message: "Google email does not match your account",
+      });
+    }
+
+    const [existingAccount] = await db
+      .select()
+      .from(oauthAccounts)
+      .where(
+        and(
+            eq(oauthAccounts.provider, "GOOGLE"),
+            eq(oauthAccounts.providerAccountId, googleUser.googleId)
+        )
+      )
+      .limit(1);
+
+    if (existingAccount) {
+      return res.status(409).json({
+        message: "This Google account is already connected",
+      });
+    }
+
+    await db.insert(oauthAccounts).values({
+      userId: currentUser.id,
+      provider: "GOOGLE",
+      providerAccountId: googleUser.googleId,
+    });
+
+    return res.status(200).json({
+      message: "Google account connected successfully",
+    });
+
+  } catch (error) {
+    console.error("Google linking error:", error);
+
+    return res.status(500).json({
+      message: "Unable to connect Google account",
+    });
+  }
+};
+

@@ -11,6 +11,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import { uniqueIndex } from "drizzle-orm/pg-core";
 import { relations, sql } from 'drizzle-orm';
+import { varchar } from 'drizzle-orm/pg-core';
 
 // -------------------- ENUMS --------------------
 export const subscriptionPlanEnum = pgEnum('subscription_plan', [
@@ -92,17 +93,63 @@ export const categoryEnum = pgEnum("Category_type",[
 // -------------------- TABLES --------------------
 
 // User
-export const users = pgTable('user', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  email: text('email').notNull().unique(),
-  username: text('username').notNull().unique(),
-  password: text('password').notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+
+export const users = pgTable("user", {
+  id: uuid("id").primaryKey().defaultRandom(),
+
+  email: text("email").notNull().unique(),
+
+  username: text("username").notNull().unique(),
+
+  // Null for Google-only accounts
+  password: text("password"),
+
+  createdAt: timestamp("created_at", {
+    withTimezone: true,
+  }).defaultNow().notNull(),
+
+  updatedAt: timestamp("updated_at", {
+    withTimezone: true,
+  }).defaultNow().notNull(),
 });
 
-export type User = typeof users.$inferSelect;   
-export type NewUser = typeof users.$inferInsert; 
+export type User = typeof users.$inferSelect;
+export type NewUser = typeof users.$inferInsert;
+
+
+export const oauthAccounts = pgTable(
+  "oauth_account",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, {
+        onDelete: "cascade",
+      }),
+
+    provider: varchar("provider", { length: 30 })
+      .notNull(),
+
+    providerAccountId: varchar("provider_account_id", {
+      length: 255,
+    }).notNull(),
+
+    createdAt: timestamp("created_at", {
+      withTimezone: true,
+    }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("oauth_provider_account_unique").on(
+      table.provider,
+      table.providerAccountId
+    ),
+    uniqueIndex("oauth_user_provider_unique").on(
+      table.userId,
+      table.provider
+    ),
+  ]
+);
 // Account
 export const accounts = pgTable('account', {
   id: uuid('id').primaryKey().defaultRandom(),

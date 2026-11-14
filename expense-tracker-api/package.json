@@ -14,7 +14,6 @@
     "db:seed:categories": "tsx src/seed/seedCategories.ts",
     "test:sms": "tsx src/services/sms.service.ts",
     "test:mongodb-dns": "tsx src/config/test-mongodb-dns.ts"
-   
   },
   "keywords": [],
   "author": "",
@@ -25,6 +24,7 @@
     "cors": "^2.8.6",
     "drizzle-orm": "^0.45.2",
     "express": "^5.2.1",
+    "google-auth-library": "^11.3.3",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.11.4",
     "pg": "^8.23.0"
