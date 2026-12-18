@@ -334,10 +334,11 @@ export const parseCbeSms = (
   // --------------------------------------------------
   // 10. RECIPIENT
 
-  
+
   // --------------------------------------------------
 
   let recipient: string | null = null;
+  
 
   if (type === "INCOME") {
     // Sender name in received transaction.
