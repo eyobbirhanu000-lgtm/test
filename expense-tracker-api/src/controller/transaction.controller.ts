@@ -713,6 +713,7 @@ export const createManualTransaction = async (
 
 
 
+
 export const getTransactions = async (req: Request, res: Response) => {
   try {
     const userId = req.user?.id;
@@ -723,17 +724,26 @@ export const getTransactions = async (req: Request, res: Response) => {
       });
     }
 
-    // Alias accounts table for transfer destination
-    const toAccount = alias(accounts, "to_account");
+    // Optional transaction limit
+    const requestedLimit = Number(req.query.limit);
 
-    const userTransactions = await db
+    if (
+      req.query.limit !== undefined &&
+      (!Number.isInteger(requestedLimit) || requestedLimit <= 0)
+    ) {
+      return res.status(400).json({
+        message: "Limit must be a positive integer",
+      });
+    }
+
+    const query = db
       .select({
         id: transactions.id,
         amount: transactions.amount,
         type: transactions.type,
         category: categories.name,
         accountName: accounts.accountName,
-        accountProvider:accounts.accountProvider,
+        accountProvider: accounts.accountProvider,
         notes: transactions.notes,
         transactedAt: transactions.transactedAt,
         createdAt: transactions.createdAt,
@@ -746,15 +756,21 @@ export const getTransactions = async (req: Request, res: Response) => {
       .leftJoin(
         accounts,
         eq(transactions.accountId, accounts.id)
-      
-      
-      ).where(eq(transactions.userId, userId))
-      .orderBy(desc(transactions.transactedAt));
+      )
+      .where(eq(transactions.userId, userId))
+      .orderBy(desc(transactions.transactedAt))
+      .$dynamic();
+
+    const userTransactions =
+      req.query.limit !== undefined
+        ? await query.limit(requestedLimit)
+        : await query;
 
     return res.status(200).json({
       message: "Transactions fetched successfully",
       transactions: userTransactions,
     });
+
   } catch (error) {
     console.error("Error on getTransactions controller:", error);
 
@@ -773,40 +789,70 @@ export const getTransactions = async (req: Request, res: Response) => {
 
 
 
+
 type ParsedSms = ParsedBankSMS & {
   timestamp: Date;
   rawMessage: string;
 };
-const getAccountId =async(provider:typeof accounts.$inferSelect.accountProvider,userId:string,accountNum:string)=>{
+const getAccountId = async (
+  provider: typeof accounts.$inferSelect.accountProvider,
+  userId: string,
+  accountNum?: string | null
+): Promise<string | null> => {
   try {
-
-    const [account] = await db
-      .select({
-        id: accounts.id,
-      })
-      .from(accounts)
-      .where(
-        and(
-          eq(accounts.userId, userId),
-          eq(accounts.accountProvider, provider),
-          like(accounts.accountNumber, `%${accountNum}`)
+    // 1. If the SMS contains an account number, match it normally.
+    if (accountNum) {
+      const [account] = await db
+        .select({ id: accounts.id })
+        .from(accounts)
+        .where(
+          and(
+            eq(accounts.userId, userId),
+            eq(accounts.accountProvider, provider),
+            like(accounts.accountNumber, `%${accountNum}`)
+          )
         )
-      )
-      .limit(1);
+        .limit(1);
 
-    return account? account?.id : null;
+      return account?.id ?? null;
+    }
 
-    
-    
+    // 2. Telebirr: users can register only one account.
+    if (provider === "TELEBIRR") {
+      const matchingAccounts = await db
+        .select({ id: accounts.id })
+        .from(accounts)
+        .where(
+          and(
+            eq(accounts.userId, userId),
+            eq(accounts.accountProvider, provider)
+          )
+        )
+        .limit(2);
 
-   
-    // console.log(userAccounts)
-    // return accountId
+      if (matchingAccounts.length === 1) {
+        return matchingAccounts[0].id;
+      }
 
+      console.log(
+        `Telebirr account resolution failed. Matching accounts: ${matchingAccounts.length}`
+      );
+
+      return null;
+    }
+
+    // 3. Other banks can have multiple accounts.
+    // Without an account number, we cannot safely identify the account.
+    console.log(
+      `Cannot resolve ${provider} account: SMS does not contain an account number.`
+    );
+
+    return null;
   } catch (error) {
+    console.error("Failed to resolve SMS account:", error);
     throw error;
   }
-}
+};
 
 
 
@@ -931,13 +977,13 @@ async function resolveSmsAccount(
   message: ParsedSms,
   userId: string
 ): Promise<string | null> {
-  if (!message.accountNumber) {
-    return null;
-  }
-
   const provider = normalizeProvider(message.provider);
 
-  return getAccountId(provider, userId, message.accountNumber);
+  return getAccountId(
+    provider,
+    userId,
+    message.accountNumber
+  );
 }
 
 // --------------------------------------------------
@@ -1184,6 +1230,10 @@ export const createSMSTransaction = async (
   res: Response
 ) => {
   try {
+    console.log(
+      "SMS REQUEST BODY:",
+      JSON.stringify(req.body, null, 2)
+    );
     // 1. Authentication
     const userId = req.user?.id;
 

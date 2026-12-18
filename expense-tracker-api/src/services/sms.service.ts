@@ -44,7 +44,9 @@ export const parseBankSMS = (
     normalizedMessage.includes("telebirr") ||
     normalizedMessage.includes("ethio telecom"))
   ) {
-    return parseTelebirrSms(message);
+    const data = parseTelebirrSms(message);
+    console.log(data)
+    return data
   }
 
   // Bank of Abyssinia
@@ -72,12 +74,12 @@ export const parseBankSMS = (
 };
 
 
-const sender = "boa";
-const message = `Dear Rodas, your account 1*****81 was debited with ETB 13,058.00. Available Balance: ETB 48.50.
-Receipt: https://cs.bankofabyssinia.com/slip/?trx=FT26296Y2QS698381
-Feedback: https://cs.bankofabyssinia.com/cs/?trx=DFT26296Y2QS6
-Link your Fayda: https://cs.bankofabyssinia.com/fayda_connect 
-For help, call 8397 (24/7 Toll-Free). Bank of Abyssinia.`
+const sender = "127";
+const message = `Dear Eyob 
+You have transferred ETB 2.00 to ASEGEDCH KASA (2519****0201) on 16/12/2026 22:14:56. Your transaction number is DLG0O0Z7PE. The service fee is  ETB 0.87 and  15% VAT on the service fee is ETB 0.13.
+ Your current E-Money Account  balance is ETB 12.56. To download your payment information please click this link: https://transactioninfo.ethiotelecom.et/receipt/DLG0O0Z7PE.
+Thank you for using telebirr
+Ethio telecom`
 
 parseBankSMS(message,sender);
 
