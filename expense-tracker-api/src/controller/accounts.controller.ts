@@ -71,6 +71,8 @@ export const linkAccount = async (req: Request, res: Response) => {
   }
 }
 
+
+
 export const getAccounts=async(req:Request,res:Response)=>{
   try {
     const userId = req.user?.id;
