@@ -30,5 +30,6 @@ export const verifyGoogleToken = async (idToken: string) => {
   return {
     googleId: payload.sub,
     email: payload.email.toLowerCase(),
+    name: payload.name?.trim() || null,
   };
 };

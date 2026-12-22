@@ -176,6 +176,8 @@ const findGoogleUser = async (googleId: string) => {
   return user ?? null;
 };
 
+
+
 export const googleLogin = async (
   req: Request,
   res: Response
@@ -183,20 +185,21 @@ export const googleLogin = async (
   try {
     const { idToken } = req.body;
 
+    // 1. Validate Google ID token
     if (!idToken || typeof idToken !== "string") {
       return res.status(400).json({
         message: "Google ID token is required",
       });
     }
 
-    // 1. Verify Google identity
+    // 2. Verify Google identity
     const googleUser = await verifyGoogleToken(idToken);
 
-    // 2. Check existing Google account
+    // 3. Find existing Google account
     let user = await findGoogleUser(googleUser.googleId);
 
     if (!user) {
-      // 3. Check existing email account
+      // 4. Check whether email already exists
       const [existingEmail] = await db
         .select()
         .from(users)
@@ -211,14 +214,19 @@ export const googleLogin = async (
         });
       }
 
+      // 5. Get actual Google profile name
+      const username =
+        googleUser.name?.trim() ||
+        googleUser.email.split("@")[0];
+
       try {
-        // 4. Create user and OAuth identity atomically
+        // 6. Create user and Google OAuth account atomically
         user = await db.transaction(async (tx) => {
           const [newUser] = await tx
             .insert(users)
             .values({
               email: googleUser.email,
-              username: `g_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+              username,
               password: null,
             })
             .returning();
@@ -232,8 +240,7 @@ export const googleLogin = async (
           return newUser;
         });
       } catch (error: any) {
-        // A concurrent request might have created
-        // the same Google identity.
+        // 7. Handle concurrent requests and duplicate identities
         if (error?.code === "23505") {
           user = await findGoogleUser(googleUser.googleId);
 
@@ -246,11 +253,14 @@ export const googleLogin = async (
 
             if (emailUser) {
               return res.status(409).json({
-                message: "An account already exists with this email.",
+                message:
+                  "An account already exists with this email.",
                 code: "GOOGLE_ACCOUNT_LINK_REQUIRED",
               });
             }
+          }
 
+          if (!user) {
             throw error;
           }
         } else {
@@ -259,15 +269,18 @@ export const googleLogin = async (
       }
     }
 
+    // 8. Ensure user exists
     if (!user) {
       throw new Error("Unable to resolve Google user");
     }
 
-    // 5. Generate your existing JWT
+    // 9. Generate JWT
     const token = generateToken(user.id);
 
+    // 10. Return authenticated user
     return res.status(200).json({
       message: "Google login successful",
+      token,
       user: {
         id: user.id,
         email: user.email,
@@ -275,7 +288,6 @@ export const googleLogin = async (
         createdAt: user.createdAt,
         updatedAt: user.updatedAt,
       },
-      token,
     });
   } catch (error) {
     console.error("Google login error:", error);
@@ -285,6 +297,7 @@ export const googleLogin = async (
     });
   }
 };
+
 
 
 
