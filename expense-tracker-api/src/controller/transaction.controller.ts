@@ -1108,7 +1108,7 @@ async function saveSmsTransaction({
         serviceCharge: balanceMessage.serviceCharge,
         vat: balanceMessage.vat,
         disasterRecovery: balanceMessage.disasterRecovery,
-        source: balanceMessage.source,
+        source: balanceMessage.source ?? "SMS",
       });
 
       const [created] = await tx

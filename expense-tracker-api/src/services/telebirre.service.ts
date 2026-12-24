@@ -1,300 +1,386 @@
 
-export type TelebirrTransactionType = "INCOME" | "EXPENSE";
-
+export type TelebirrTransactionType = "INCOME" | "EXPENSE" | "TRANSFER";
 
 export interface ParsedTelebirrTransaction {
   provider: "TELEBIRR";
   type: TelebirrTransactionType;
-  source: "SMS";
+
+  source: string | null;
+  sender: string | null;
+  recipient: string | null;
 
   transactionAmount: number;
-  totalDeducted: number | null;
+  totalDeducted: number;
   amount: number;
 
   serviceCharge: number;
   vat: number;
+  disasterRecovery: number;
 
   accountNumber: string | null;
   toAccountNumber: string | null;
-  recipient: string | null;
-  disasterRecovery: number;
 
   description: string | null;
-
   balanceAfter: number | null;
 
   transactedAt: string | null;
-
   transactionNumber: string | null;
   receiptUrl: string | null;
 }
 
-const parseMoney = (value?: string | null): number | null => {
-  if (!value) return null;
+const clean = (value: string) =>
+  value.replace(/\s+/g, " ").trim();
 
-  const amount = Number(value.replace(/,/g, ""));
-  return Number.isFinite(amount) ? amount : null;
+const parseAmount = (value?: string | null): number => {
+  if (!value) return 0;
+
+  const parsed = Number(value.replace(/,/g, "").trim());
+  return Number.isFinite(parsed) ? parsed : 0;
 };
 
-const extractMoney = (
-  pattern: RegExp,
-  message: string
-): number | null => {
+const extractAmount = (pattern: RegExp, message: string): number | null => {
   const match = message.match(pattern);
-  return parseMoney(match?.[1]);
+  return match?.[1] ? parseAmount(match[1]) : null;
 };
 
-const extractTransactionNumber = (
-  message: string
-): string | null => {
+const extractDate = (message: string): string | null => {
   const patterns = [
-    /by transaction number\s+([A-Z0-9]+)/i,
-    /Your transaction number is\s+([A-Z0-9]+)/i,
-    /transaction number\s+([A-Z0-9]+)/i,
+    // 2026-10-29 09:25:09
+    /\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\b/i,
+
+    // 24/12/2026 09:37:33
+    /\b(\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}:\d{2})\b/i,
+
+    // 24-12-2026 09:37:33
+    /\b(\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2})\b/i,
   ];
 
   for (const pattern of patterns) {
     const match = message.match(pattern);
-    if (match) return match[1].toUpperCase();
+    if (match?.[1]) return match[1];
   }
 
   return null;
 };
 
-const extractReceiptUrl = (
-  message: string,
-  transactionNumber: string | null
-): string | null => {
-  const match = message.match(
-    /https?:\/\/transactioninfo\.ethiotelecom\.et\/receipt\/([A-Z0-9]+)/i
-  );
-
-  // Prefer the actual URL included in the SMS.
-  if (match) {
-    return match[0].replace(/[.,;]+$/, "");
-  }
-
-  // Construct the receipt URL using the observed Telebirr format.
-  // Confirm this pattern for each transaction type before relying on it.
-  if (transactionNumber) {
-    return `https://transactioninfo.ethiotelecom.et/receipt/${transactionNumber}`;
-  }
-
-  return null;
-};
-
-
-const extractAccountNumber = (
-  message: string
-): string | null => {
-  const match = message.match(
-    /to your telebirr Account\s+([+\d]+)/i
-  );
-
-  return match?.[1].slice(3) ?? null;
-};
-
-const extractRecipient = (
-  message: string
-): string | null => {
+const extractTransactionNumber = (message: string): string | null => {
   const patterns = [
-    /from\s+(.+?)\s*\(([^)]*)\)\s+on\s+\d{2}\/\d{2}\/\d{4}/i,
-    /transferred\s+ETB\s*[\d,]+(?:\.\d+)?\s+to\s+(.+?)\s*\(([^)]*)\)\s+on\s+\d{2}\/\d{2}\/\d{4}/i,
+    /transaction number\s*(?:is|:)?\s*([A-Z0-9]+)/i,
+    /transaction\s*(?:id|reference|ref)\s*(?:is|:)?\s*([A-Z0-9]+)/i,
   ];
 
-  // Outgoing transfer recipient.
-  const outgoing = message.match(patterns[1]);
-
-  if (outgoing) {
-    return outgoing[1].trim();
-  }
-
-  // Incoming sender.
-  const incoming = message.match(patterns[0]);
-
-  if (incoming) {
-    return incoming[1].trim();
+  for (const pattern of patterns) {
+    const match = message.match(pattern);
+    if (match?.[1]) return match[1].trim();
   }
 
   return null;
 };
 
-const extractCounterpartyNumber = (
-  message: string,
-  type: TelebirrTransactionType
-): string | null => {
+const extractBalance = (message: string): number | null => {
+  const patterns = [
+    /current\s+(?:e-money\s+)?(?:account\s+)?balance\s+is\s+ETB\s*([\d,]+(?:\.\d{1,2})?)/i,
+    /current balance\s*[:\-]?\s*ETB\s*([\d,]+(?:\.\d{1,2})?)/i,
+    /balance\s+is\s+ETB\s*([\d,]+(?:\.\d{1,2})?)/i,
+  ];
+
+  for (const pattern of patterns) {
+    const value = extractAmount(pattern, message);
+    if (value !== null) return value;
+  }
+
+  return null;
+};
+
+const extractAccountNumber = (message: string): string | null => {
+  const patterns = [
+    /your telebirr account\s+(\d{9,15})/i,
+    /your telebirr account\s+(\d{3,15})/i,
+    /to your telebirr account\s+(\d{9,15})/i,
+    /your account\s+(\d{9,15})/i,
+  ];
+
+  for (const pattern of patterns) {
+    const match = message.match(pattern);
+    if (match?.[1]) return match[1];
+  }
+
+  return null;
+};
+
+const extractReceiptUrl = (message: string): string | null => {
   const match = message.match(
-    /\((\+?\d[\d* ]{4,})\)/
+    /(https?:\/\/[^\s]+\/receipt\/[A-Z0-9]+)/i
   );
 
-  if (match) {
-    // Preserve the displayed number, including masking.
-    return match[1].replace(/\s+/g, "");
-  }
-
-  if (type === "INCOME") {
-    return null;
-  }
-
-  return null;
+  return match?.[1]?.replace(/[.,]+$/, "") ?? null;
 };
 
-const extractTransactionDate = (
-  message: string
-): string | null => {
-  // Format 1: 2026-10-22 17:10:07
-  const isoMatch = message.match(
-    /on\s+(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/i
-  );
-
-  if (isoMatch) {
-    const [, year, month, day, hour, minute, second] =
-      isoMatch;
-
-    return `${year}-${month}-${day}T${hour}:${minute}:${second}+03:00`;
-  }
-
-  // Format 2: 22/10/2026 17:10:07
-  // Telebirr examples use DD/MM/YYYY.
-  const localMatch = message.match(
-    /on\s+(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/i
-  );
-
-  if (localMatch) {
-    const [, day, month, year, hour, minute, second] =
-      localMatch;
-
-    return `${year}-${month}-${day}T${hour}:${minute}:${second}+03:00`;
-  }
-
-  return null;
+const extractGreetingName = (message: string): string | null => {
+  const match = message.match(/^Dear\s+([^,.\n]+)[,\s]/i);
+  return match?.[1]?.trim() ?? null;
 };
 
+const extractFee = (message: string, pattern: RegExp): number => {
+  return extractAmount(pattern, message) ?? 0;
+};
 
 export const parseTelebirrSms = (
-  message: string
+  rawMessage: string
 ): ParsedTelebirrTransaction | null => {
-  const text = message
-    .replace(/\r?\n/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  if (!rawMessage?.trim()) return null;
 
-  if (!/Thank you for using telebirr/i.test(text)) {
-    return null;
+  const message = clean(rawMessage);
+
+  const isTelebirrMessage =
+    /telebirr|ethio telecom/i.test(message);
+
+  if (!isTelebirrMessage) return null;
+
+  // Common transaction details
+  const transactionNumber = extractTransactionNumber(message);
+  const transactedAt = extractDate(message);
+  const accountNumber = extractAccountNumber(message);
+  const balanceAfter = extractBalance(message);
+  const receiptUrl = extractReceiptUrl(message);
+
+  const serviceCharge = extractFee(
+    message,
+    /service fee\s+is\s+ETB\s*([\d,]+(?:\.\d{1,2})?)/i
+  );
+
+  const vat = extractFee(
+    message,
+    /(?:15%\s+)?VAT\s+(?:on\s+the\s+service\s+fee\s+)?is\s+ETB\s*([\d,]+(?:\.\d{1,2})?)/i
+  );
+
+  const disasterRecovery = extractFee(
+    message,
+    /disaster recovery(?:\s+contribution)?\s*(?:is|of)?\s*ETB\s*([\d,]+(?:\.\d{1,2})?)/i
+  );
+
+  // --------------------------------------------------
+  // 1. Incoming money: newer Telebirr agent format
+  // Example:
+  // Your telebirr account ... has been credited with ETB 200
+  // --------------------------------------------------
+
+  const creditedMatch = message.match(
+    /your telebirr account\s+(\d{9,15})\s+has been credited with ETB\s*([\d,]+(?:\.\d{1,2})?)\s+on\s+(.+?)\s+via\s+(.+?)\.\s*(?:your transaction number|$)/i
+  );
+
+  if (creditedMatch) {
+    const userAccount = creditedMatch[1];
+    const amount = parseAmount(creditedMatch[2]);
+    const sender = creditedMatch[4].trim();
+
+    return {
+      provider: "TELEBIRR",
+      type: "INCOME",
+
+      source: sender,
+      sender,
+      recipient: extractGreetingName(message),
+
+      transactionAmount: amount,
+      totalDeducted: 0,
+      amount,
+
+      serviceCharge: 0,
+      vat: 0,
+      disasterRecovery: 0,
+
+      accountNumber: userAccount,
+      toAccountNumber: null,
+
+      description: `Money received via ${sender}`,
+      balanceAfter,
+
+      transactedAt,
+      transactionNumber,
+      receiptUrl,
+    };
   }
 
-  let type: TelebirrTransactionType;
-  let transactionAmount: number | null;
-  let description: string | null = null;
-  let recipient: string | null = null;
-  let toAccountNumber: string | null = null;
+  // --------------------------------------------------
+  // 2. Incoming money: older bank-to-Telebirr format
+  // Example:
+  // You have received ETB 1,000 by transaction number ...
+  // from Commercial Bank of Ethiopia to your telebirr Account ...
+  // --------------------------------------------------
 
-  const receivedMatch = text.match(
-    /You have received\s+ETB\s*([\d,]+(?:\.\d+)?)/i
+  const receivedMatch = message.match(
+    /you have received ETB\s*([\d,]+(?:\.\d{1,2})?)\s+by transaction number\s+([A-Z0-9]+)\s+on\s+(.+?)\s+from\s+(.+?)\s+to your telebirr account\s+(\d{9,15})\s*-\s*(.+?)(?:\.\s*your current balance|$)/i
   );
 
-  const transferredMatch = text.match(
-    /You have transferred\s+ETB\s*([\d,]+(?:\.\d+)?)/i
-  );
+  if (receivedMatch) {
+    const amount = parseAmount(receivedMatch[1]);
+    const sender = receivedMatch[4].trim();
+    const userAccount = receivedMatch[5].trim();
+    const recipient = receivedMatch[6].trim();
 
-  const paidMatch = text.match(
-    /You have paid\s+ETB\s*([\d,]+(?:\.\d+)?)\s+for\s+(.+?)\s+purchase made for\s+([+\d]+)\s+on\s+/i
-  );
+    return {
+      provider: "TELEBIRR",
+      type: "INCOME",
 
-  if (transferredMatch) {
-    type = "EXPENSE";
-    transactionAmount = parseMoney(transferredMatch[1]);
+      source: sender,
+      sender,
+      recipient,
 
-    const transferDetails = text.match(
-      /You have transferred\s+ETB\s*[\d,]+(?:\.\d+)?\s+to\s+(.+?)\s*\(([^)]*)\)\s+on\s+/i
-    );
+      transactionAmount: amount,
+      totalDeducted: 0,
+      amount,
 
-    if (transferDetails) {
-      recipient = transferDetails[1].trim();
-      toAccountNumber = transferDetails[2]
-        .trim()
-        .replace(/\s+/g, "");
-    }
-  } else if (paidMatch) {
-    type = "EXPENSE";
-    transactionAmount = parseMoney(paidMatch[1]);
-    description = paidMatch[2].trim();
-    recipient = description;
-    toAccountNumber = paidMatch[3];
-  } else if (receivedMatch) {
-    type = "INCOME";
-    transactionAmount = parseMoney(receivedMatch[1]);
+      serviceCharge: 0,
+      vat: 0,
+      disasterRecovery: 0,
 
-    const incomingDetails = text.match(
-      /You have received\s+ETB\s*[\d,]+(?:\.\d+)?\s+from\s+(.+?)\s*\(([^)]*)\)\s+on\s+/i
-    );
+      accountNumber: userAccount,
+      toAccountNumber: null,
 
-    if (incomingDetails) {
-      recipient = incomingDetails[1].trim();
-      toAccountNumber = incomingDetails[2]
-        .trim()
-        .replace(/\s+/g, "");
-    }
-  } else {
-    return null;
+      description: `Money received from ${sender}`,
+      balanceAfter,
+
+      transactedAt,
+      transactionNumber: receivedMatch[2].trim(),
+      receiptUrl,
+    };
   }
 
-  if (transactionAmount === null) return null;
+  // --------------------------------------------------
+  // 3. Outgoing transfer
+  // Example:
+  // You have transferred ETB 10.00 to ABDULFUAD ABRAR
+  // (2519****7787) on ...
+  // --------------------------------------------------
 
-  const serviceCharge =
-    extractMoney(
-      /The service fee is\s*ETB\s*([\d,]+(?:\.\d+)?)/i,
-      text
-    ) ?? 0;
-
-  const vat =
-    extractMoney(
-      /15%\s*VAT on the service fee is\s*ETB\s*([\d,]+(?:\.\d+)?)/i,
-      text
-    ) ?? 0;
-
-  const balanceAfter = extractMoney(
-    /current (?:E-Money Account )?balance is\s*ETB\s*([\d,]+(?:\.\d+)?)/i,
-    text
+  const transferMatch = message.match(
+    /you have transferred ETB\s*([\d,]+(?:\.\d{1,2})?)\s+to\s+(.+?)\s+\(([^)]+)\)\s+on\s+(.+?)(?:\.\s*your transaction number|$)/i
   );
 
-  const transactionNumber = extractTransactionNumber(text);
+  if (transferMatch) {
+    const amount = parseAmount(transferMatch[1]);
+    const recipient = transferMatch[2].trim();
+    const recipientAccount = transferMatch[3].trim();
 
-  const totalDeducted =
-    type === "EXPENSE"
-      ? extractMoney(
-          /(?:total deducted|total of)\s*ETB\s*([\d,]+(?:\.\d+)?)/i,
-          text
-        ) ?? transactionAmount + serviceCharge + vat
-      : null;
+    const totalDeducted =
+      amount + serviceCharge + vat + disasterRecovery;
 
-  const accountNumber = extractAccountNumber(text);
+    return {
+      provider: "TELEBIRR",
+      type: "TRANSFER",
 
-  return {
-    provider: "TELEBIRR",
-    type,
-    source: "SMS",
+      source: "My Telebirr account",
+      sender: extractGreetingName(message),
+      recipient,
 
-    transactionAmount,
-    totalDeducted,
-    amount:
-      type === "EXPENSE"
-        ? totalDeducted!
-        : transactionAmount,
+      transactionAmount: amount,
+      totalDeducted,
+      amount,
 
-    serviceCharge,
-    vat,
-    disasterRecovery: 0,
+      serviceCharge,
+      vat,
+      disasterRecovery,
 
-    accountNumber,
-    toAccountNumber,
-    recipient,
-    description,
+      accountNumber,
+      toAccountNumber: recipientAccount,
 
-    balanceAfter,
-    transactedAt: extractTransactionDate(text),
+      description: `Transfer to ${recipient}`,
+      balanceAfter,
 
-    transactionNumber,
-    receiptUrl: extractReceiptUrl(text, transactionNumber),
-  };
+      transactedAt,
+      transactionNumber,
+      receiptUrl,
+    };
+  }
+
+  // --------------------------------------------------
+  // 4. Package purchase / service payment
+  // Example:
+  // You have paid ETB 5.00 for package Daily Internet
+  // Package 120 MB purchase made for 956288489 on ...
+  // --------------------------------------------------
+
+  const packageMatch = message.match(
+    /you have paid ETB\s*([\d,]+(?:\.\d{1,2})?)\s+for\s+(.+?)\s+purchase made for\s+(\d{6,15})\s+on\s+(.+?)(?:\.\s*your transaction number|$)/i
+  );
+
+  if (packageMatch) {
+    const amount = parseAmount(packageMatch[1]);
+    const packageName = packageMatch[2].trim();
+    const targetNumber = packageMatch[3].trim();
+
+    const totalDeducted =
+      amount + serviceCharge + vat + disasterRecovery;
+
+    return {
+      provider: "TELEBIRR",
+      type: "EXPENSE",
+
+      source: "My Telebirr account",
+      sender: extractGreetingName(message),
+      recipient: packageName,
+
+      transactionAmount: amount,
+      totalDeducted,
+      amount,
+
+      serviceCharge,
+      vat,
+      disasterRecovery,
+
+      accountNumber,
+      toAccountNumber: targetNumber,
+
+      description: `Purchase: ${packageName}`,
+      balanceAfter,
+
+      transactedAt,
+      transactionNumber,
+      receiptUrl,
+    };
+  }
+
+  // --------------------------------------------------
+  // 5. Generic incoming payment fallback
+  // --------------------------------------------------
+
+  const genericReceivedMatch = message.match(
+    /you have received ETB\s*([\d,]+(?:\.\d{1,2})?)/i
+  );
+
+  if (genericReceivedMatch) {
+    const amount = parseAmount(genericReceivedMatch[1]);
+
+    return {
+      provider: "TELEBIRR",
+      type: "INCOME",
+
+      source: null,
+      sender: null,
+      recipient: extractGreetingName(message),
+
+      transactionAmount: amount,
+      totalDeducted: 0,
+      amount,
+
+      serviceCharge: 0,
+      vat: 0,
+      disasterRecovery: 0,
+
+      accountNumber,
+      toAccountNumber: null,
+
+      description: "Telebirr money received",
+      balanceAfter,
+
+      transactedAt,
+      transactionNumber,
+      receiptUrl,
+    };
+  }
+
+  // Unknown Telebirr SMS format.
+  // Return null instead of creating an incorrect transaction.
+  return null;
 };
