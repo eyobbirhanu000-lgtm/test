@@ -103,12 +103,23 @@ const getAccountNumber = (message: string): string | null => {
   return null;
 };
 
-const getReceiptUrl = (message: string): string | null => {
+const getReceiptUrl = (
+  message: string,
+  transactionNumber?: string | null
+): string | null => {
   const match = message.match(
     /https?:\/\/[^\s]+\/receipt\/[A-Z0-9]+/i
   );
 
-  return match?.[0]?.replace(/[.,]+$/, "") ?? null;
+  if (match?.[0]) {
+    return match[0].replace(/[.,]+$/, "");
+  }
+
+  if (transactionNumber) {
+    return `https://transactioninfo.ethiotelecom.et/receipt/${transactionNumber}`;
+  }
+
+  return null;
 };
 
 const getGreetingName = (message: string): string | null => {
@@ -154,7 +165,7 @@ export const parseTelebirrSms = (
   const transactedAt = getDate(message);
   const accountNumber = getAccountNumber(message);
   const balanceAfter = getBalance(message);
-  const receiptUrl = getReceiptUrl(message);
+  const receiptUrl = getReceiptUrl(message, transactionNumber);
 
   // --------------------------------------------------
   // 1. Incoming: Telebirr agent credit
@@ -219,7 +230,7 @@ export const parseTelebirrSms = (
       balanceAfter,
       transactedAt,
       transactionNumber: bankReceivedMatch[2],
-      receiptUrl,
+      receiptUrl: getReceiptUrl(message, bankReceivedMatch[2]),
     };
   }
 
