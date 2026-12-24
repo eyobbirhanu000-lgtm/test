@@ -21,6 +21,10 @@ export interface ParsedTelebirrTransaction {
   receiptUrl: string | null;
 }
 
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
 const normalize = (message: string): string =>
   message.replace(/\s+/g, " ").trim();
 
@@ -130,6 +134,10 @@ const getDisasterRecovery = (message: string): number =>
     /disaster recovery(?:\s+contribution)?\s*(?:is|of)?\s*ETB\s*([\d,]+(?:\.\d{1,2})?)/i
   ) ?? 0;
 
+// --------------------------------------------------
+// MAIN TELEBIRR PARSER
+// --------------------------------------------------
+
 export const parseTelebirrSms = (
   rawMessage: string
 ): ParsedTelebirrTransaction | null => {
@@ -149,7 +157,7 @@ export const parseTelebirrSms = (
   const receiptUrl = getReceiptUrl(message);
 
   // --------------------------------------------------
-  // 1. Incoming money: Telebirr agent
+  // 1. Incoming: Telebirr agent credit
   // --------------------------------------------------
 
   const agentMatch = message.match(
@@ -173,7 +181,7 @@ export const parseTelebirrSms = (
       toAccountNumber: null,
       recipient: greetingName,
       disasterRecovery: 0,
-      description: `Received from ${sender}`,
+      description: `Received via ${sender}`,
       balanceAfter,
       transactedAt,
       transactionNumber,
@@ -182,17 +190,17 @@ export const parseTelebirrSms = (
   }
 
   // --------------------------------------------------
-  // 2. Incoming money: bank-to-Telebirr
+  // 2. Incoming: Bank-to-Telebirr transfer
   // --------------------------------------------------
 
-  const receivedMatch = message.match(
+  const bankReceivedMatch = message.match(
     /you have received ETB\s*([\d,]+(?:\.\d{1,2})?)\s+by transaction number\s+([A-Z0-9]+)\s+on\s+(.+?)\s+from\s+(.+?)\s+to your telebirr account\s+(\d{9,15})\s*-\s*(.+?)(?:\.\s*your current balance|$)/i
   );
 
-  if (receivedMatch) {
-    const amount = toAmount(receivedMatch[1]);
-    const sender = receivedMatch[4].trim();
-    const recipient = receivedMatch[6].trim();
+  if (bankReceivedMatch) {
+    const amount = toAmount(bankReceivedMatch[1]);
+    const sender = bankReceivedMatch[4].trim();
+    const recipient = bankReceivedMatch[6].trim();
 
     return {
       provider: "TELEBIRR",
@@ -203,22 +211,56 @@ export const parseTelebirrSms = (
       amount,
       serviceCharge: 0,
       vat: 0,
-      accountNumber: receivedMatch[5],
+      accountNumber: bankReceivedMatch[5],
       toAccountNumber: null,
       recipient,
       disasterRecovery: 0,
       description: `Received from ${sender}`,
       balanceAfter,
       transactedAt,
-      transactionNumber: receivedMatch[2],
+      transactionNumber: bankReceivedMatch[2],
       receiptUrl,
     };
   }
 
   // --------------------------------------------------
-  // 3. Outgoing transfer
-  // IMPORTANT: Return EXPENSE, not TRANSFER.
-  // The controller handles transfer pairing.
+  // 3. Incoming: Telebirr user-to-user transfer
+  // --------------------------------------------------
+
+  const userReceivedMatch = message.match(
+    /you have received ETB\s*([\d,]+(?:\.\d{1,2})?)\s+from\s+(.+?)\s*\(([^)]+)\)\s+on\s+(.+?)(?:\.\s*your transaction number|$)/i
+  );
+
+  if (userReceivedMatch) {
+    const amount = toAmount(userReceivedMatch[1]);
+    const sender = userReceivedMatch[2].trim();
+    const senderAccount = userReceivedMatch[3].trim();
+
+    return {
+      provider: "TELEBIRR",
+      type: "INCOME",
+      source: "SMS",
+      transactionAmount: amount,
+      totalDeducted: 0,
+      amount,
+      serviceCharge: 0,
+      vat: 0,
+      accountNumber,
+      toAccountNumber: senderAccount,
+      recipient: sender,
+      disasterRecovery: 0,
+      description: `Received from ${sender}`,
+      balanceAfter,
+      transactedAt,
+      transactionNumber,
+      receiptUrl,
+    };
+  }
+
+  // --------------------------------------------------
+  // 4. Outgoing: Telebirr transfer
+  // IMPORTANT: EXPENSE allows your controller to
+  // identify and pair it with a matching INCOME SMS.
   // --------------------------------------------------
 
   const transferMatch = message.match(
@@ -259,7 +301,7 @@ export const parseTelebirrSms = (
   }
 
   // --------------------------------------------------
-  // 4. Package / service purchase
+  // 5. Outgoing: Internet package / service purchase
   // --------------------------------------------------
 
   const packageMatch = message.match(
@@ -298,10 +340,6 @@ export const parseTelebirrSms = (
       receiptUrl,
     };
   }
-
-  // --------------------------------------------------
-  // 5. Unknown formats: do not create incorrect data.
-  // --------------------------------------------------
 
   return null;
 };
