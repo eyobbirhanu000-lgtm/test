@@ -97,7 +97,7 @@ const getAccountNumber = (message: string): string | null => {
 
   for (const pattern of patterns) {
     const match = message.match(pattern);
-    if (match?.[1]) return match[1];
+    if (match?.[1]) return match[1].slice(3);
   }
 
   return null;
