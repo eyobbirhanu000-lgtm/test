@@ -74,14 +74,6 @@ export const parseBankSMS = (
 };
 
 
-const sender = "127";
-const message = `Dear Eyob 
-You have transferred ETB 2.00 to ASEGEDCH KASA (2519****0201) on 16/12/2026 22:14:56. Your transaction number is DLG0O0Z7PE. The service fee is  ETB 0.87 and  15% VAT on the service fee is ETB 0.13.
- Your current E-Money Account  balance is ETB 12.56. To download your payment information please click this link: https://transactioninfo.ethiotelecom.et/receipt/DLG0O0Z7PE.
-Thank you for using telebirr
-Ethio telecom`
-
-parseBankSMS(message,sender);
 
 export type ParsedBankSMS = NonNullable<
   ReturnType<typeof parseBankSMS>

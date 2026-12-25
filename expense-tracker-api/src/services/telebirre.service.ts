@@ -97,12 +97,15 @@ const getAccountNumber = (message: string): string | null => {
 
   for (const pattern of patterns) {
     const match = message.match(pattern);
-    if (match?.[1]){
-      
-      const accNum = match[1].slice(3);
-      console.log(accNum);
-      return accNum;
-    } 
+
+    if (match?.[1]) {
+      const accountNumber = match[1];
+
+      // Remove Ethiopia's country code (251).
+      return accountNumber.startsWith("251")
+        ? accountNumber.slice(3)
+        : accountNumber;
+    }
   }
 
   return null;
@@ -193,7 +196,7 @@ export const parseTelebirrSms = (
       amount,
       serviceCharge: 0,
       vat: 0,
-      accountNumber: agentMatch[1],
+      accountNumber: getAccountNumber(message),
       toAccountNumber: null,
       recipient: greetingName,
       disasterRecovery: 0,
@@ -227,7 +230,7 @@ export const parseTelebirrSms = (
       amount,
       serviceCharge: 0,
       vat: 0,
-      accountNumber: bankReceivedMatch[5],
+      accountNumber: getAccountNumber(message),
       toAccountNumber: null,
       recipient,
       disasterRecovery: 0,
